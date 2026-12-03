@@ -4,6 +4,8 @@
 --   * 每台设备独立运行一个脚本实例，实例之间变量和输入互不共享。
 --   * on_frame(frame) 永远收到当前最新帧；处理较慢时旧帧会被丢弃，不会累积延迟。
 --   * 坐标以当前视频帧左上角为 (0, 0)，x 向右、y 向下。
+-- 可选：在文件头添加一行 `-- @capture_size long_edge=1280`，固定脚本需要的长边。
+-- 也可使用 short_edge=720 或 native；FPS 始终跟随采集档位。不声明则使用档位尺寸。
 
 -- 将自己的 template.png 放在本脚本目录；不依赖安装路径或用户名。
 local template = forge.asset("template.png")
@@ -20,7 +22,10 @@ forge.log("设备名称：" .. forge.device_name)
 -- forge.log(text)：向后端事件流输出日志。
 -- forge.wait(ms)：阻塞当前脚本指定毫秒；等待期间仍可响应停止请求。
 forge.log(string.format("脚本启动时间：%.1f ms", forge.monotonic_ms()))
-forge.log(string.format("性能档位：%s，建议扫描间隔：%dms", forge.performance_profile(), forge.recommended_interval_ms()))
+local capture = forge.capture_settings()
+local capture_size = capture.short_edge and ("短边 " .. capture.short_edge .. "P") or (capture.max_size == 0 and "原机分辨率" or ("最长边 " .. capture.max_size))
+if capture.script_size_override then capture_size = "脚本指定 · " .. capture_size end
+forge.log(string.format("采集档位：%s，%s，最大帧率：%d FPS", capture.profile, capture_size, capture.max_fps))
 
 -- forge.script_dir：当前命名脚本的目录。
 -- forge.asset(relative_path)：安全拼接脚本目录内的模板/资源，不依赖操作系统和安装位置。
@@ -32,7 +37,7 @@ forge.log(string.format("性能档位：%s，建议扫描间隔：%dms", forge.p
 if false then -- 仅展示，不与本示例后面的 on_frame 同时启用
     forge.vision {
         threshold = 0.85,                 -- 所有目标的默认阈值
-        roi = {0, 0, 1280, 720},          -- 可省略，即全屏
+        -- roi 可省略，即全屏；具体区域按 frame.width/frame.height 计算
         interval_ms = 30,                 -- 未命中后至少等待多久再识别，降低功耗
         after_match_ms = 500,             -- 命中后全局冷却
         action = {type = "tap", radius = 4}, -- 默认点击匹配中心

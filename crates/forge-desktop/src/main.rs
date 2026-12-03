@@ -11,14 +11,20 @@ use std::{
 };
 use tungstenite::client::IntoClientRequest;
 
-const DEFAULT_API: &str = "http://127.0.0.1:27180/api/v1";
+const DEFAULT_API: &str = "http://127.0.0.1:27180/api/v2";
 
 #[derive(Clone, Deserialize)]
 struct Device {
     serial: String,
+    device_id: String,
     state: String,
     model: Option<String>,
     wireless: bool,
+}
+#[derive(Deserialize)]
+struct PairResult {
+    devices: Vec<Device>,
+    connected: bool,
 }
 #[derive(Clone, Deserialize)]
 struct PairingService {
@@ -63,12 +69,52 @@ struct Metrics {
     preview_leases: u64,
     #[serde(default)]
     activity_state: String,
-    profile: String,
     preview_profile: String,
+}
+#[derive(Clone, Deserialize)]
+struct CaptureInfo {
+    profile: String,
+    short_edge: Option<u32>,
+    #[serde(skip)]
+    session_id: String,
+    #[serde(skip)]
+    script_active: bool,
+    max_size: u32,
+    script_size_override: bool,
+    max_fps: u32,
+}
+impl CaptureInfo {
+    fn label(&self) -> String {
+        let preset = match self.profile.as_str() {
+            "eco" => "节能",
+            "balanced" => "均衡",
+            "realtime" => "实时",
+            _ => "采集",
+        };
+        let size = if let Some(short) = self.short_edge {
+            format!("短边 {short}P")
+        } else if self.max_size == 0 {
+            "原机分辨率".into()
+        } else {
+            format!("最长边 {}", self.max_size)
+        };
+        let source = if self.script_size_override {
+            "脚本指定 · "
+        } else {
+            ""
+        };
+        format!(
+            "采集：{} · {}{} / {} FPS",
+            preset, source, size, self.max_fps
+        )
+    }
 }
 #[derive(Clone, Deserialize)]
 struct SessionStateSnapshot {
     serial: String,
+    session_id: String,
+    capture: CaptureInfo,
+    script_active: bool,
     #[serde(default)]
     preview_mode: String,
 }
@@ -91,6 +137,13 @@ enum Inspect {
     Point,
     Region,
 }
+struct RegionSelection {
+    serial: String,
+    session_id: String,
+    path: String,
+    frame_size: [u32; 2],
+    bounds: [u32; 4],
+}
 impl Mode {
     fn api(self) -> &'static str {
         match self {
@@ -108,26 +161,27 @@ enum Command {
     StopSession(String),
     StopAllSessions,
     SetMode(String, Mode),
-    SetScriptProfile(String, String),
     SetPreviewProfile(String, String),
+    SetCaptureProfile(String, String),
     RunScript(String, String),
     StopScript(String),
     StopAllScripts,
-    SaveRegion(String, String, u32, u32, u32, u32),
+    SaveRegion(RegionSelection),
 }
 enum Event {
     Devices(Vec<Device>),
     PairingServices(Result<Vec<PairingService>, String>),
-    PairingFinished(Result<(), String>),
+    PairingFinished(Result<bool, String>),
     Scripts(Vec<String>),
     Runs(Vec<ScriptRun>),
-    Sessions(Vec<String>),
+    Sessions(Vec<SessionStateSnapshot>),
     Metrics(HashMap<String, Metrics>),
     Saved(String, String),
     Status(String),
 }
 
 struct DecodedFrame {
+    session_id: String,
     size: [usize; 2],
     rgba: Vec<u8>,
 }
@@ -147,10 +201,16 @@ fn store_decoded_frame(latest_frames: &LatestFrames, serial: String, frame: Deco
         .insert(serial, frame);
 }
 
-fn store_latest_frame(latest_frames: &LatestFrames, serial: String, bytes: Vec<u8>) -> bool {
+fn store_latest_frame(
+    latest_frames: &LatestFrames,
+    serial: String,
+    session_id: String,
+    bytes: Vec<u8>,
+) -> bool {
     if let Ok(image) = image::load_from_memory(&bytes) {
         let rgba = image.to_rgba8();
         let decoded = DecodedFrame {
+            session_id,
             size: [rgba.width() as usize, rgba.height() as usize],
             rgba: rgba.into_raw(),
         };
@@ -169,7 +229,7 @@ struct App {
     devices: Vec<Device>,
     scripts: Vec<String>,
     runs: HashMap<String, ScriptRun>,
-    sessions: HashSet<String>,
+    sessions: HashMap<String, CaptureInfo>,
     selected: HashMap<String, String>,
     textures: HashMap<String, TextureHandle>,
     modes: HashMap<String, Mode>,
@@ -213,7 +273,7 @@ impl App {
             devices: vec![],
             scripts: vec![],
             runs: HashMap::new(),
-            sessions: HashSet::new(),
+            sessions: HashMap::new(),
             selected: HashMap::new(),
             textures: HashMap::new(),
             modes: HashMap::new(),
@@ -266,9 +326,13 @@ impl App {
                     self.pairing_busy = false;
                     self.pairing_code.clear();
                     match result {
-                        Ok(()) => {
+                        Ok(connected) => {
                             self.pairing_open = false;
-                            self.status = "无线调试配对成功".into();
+                            self.status = if connected {
+                                "无线调试配对并连接成功".into()
+                            } else {
+                                "配对成功，请填写手机无线调试连接地址".into()
+                            };
                             self.queue_command(Command::Refresh);
                         }
                         Err(error) => {
@@ -285,14 +349,34 @@ impl App {
                         .collect()
                 }
                 Event::Sessions(v) => {
-                    for serial in &v {
+                    for session in &v {
+                        if self
+                            .sessions
+                            .get(&session.serial)
+                            .is_some_and(|old| old.session_id != session.session_id)
+                        {
+                            self.textures.remove(&session.serial);
+                            self.points.remove(&session.serial);
+                            self.drag_starts.remove(&session.serial);
+                        }
                         self.modes
-                            .entry(serial.clone())
+                            .entry(session.serial.clone())
                             .or_insert(Mode::FiveSeconds);
                     }
-                    self.sessions = v.into_iter().collect();
+                    self.sessions = v
+                        .into_iter()
+                        .map(|mut session| {
+                            session.capture.script_active = session.script_active;
+                            session.capture.session_id = session.session_id;
+                            (session.serial, session.capture)
+                        })
+                        .collect();
                     self.textures
-                        .retain(|serial, _| self.sessions.contains(serial));
+                        .retain(|serial, _| self.sessions.contains_key(serial));
+                    self.points
+                        .retain(|serial, _| self.sessions.contains_key(serial));
+                    self.drag_starts
+                        .retain(|serial, _| self.sessions.contains_key(serial));
                 }
                 Event::Metrics(v) => self.metrics = v,
                 Event::Status(v) => self.status = v,
@@ -310,6 +394,13 @@ impl App {
         };
         changed |= !frames.is_empty();
         for (serial, frame) in frames {
+            if !self
+                .sessions
+                .get(&serial)
+                .is_some_and(|capture| capture.session_id == frame.session_id)
+            {
+                continue;
+            }
             let color = ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba);
             if let Some(texture) = self.textures.get_mut(&serial) {
                 texture.set(color, egui::TextureOptions::LINEAR)
@@ -495,17 +586,48 @@ impl eframe::App for App {
         }
         egui::Frame::central_panel(ui.style()).show(ui,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{if self.devices.is_empty(){ui.vertical_centered(|ui|{ui.add_space(80.0);ui.heading("未发现设备");ui.label("请连接 USB 或无线 ADB 设备");});return;}
    let columns=if ui.available_width()<620.0{1}else if ui.available_width()<980.0{2}else{3};let width=(ui.available_width()-12.0*(columns-1)as f32)/columns as f32;
-   for row in self.devices.chunks(columns){ui.horizontal_top(|ui|{for device in row{let serial=&device.serial;let session_running=self.sessions.contains(serial);let run=self.runs.get(serial);
+   for row in self.devices.chunks(columns){ui.horizontal_top(|ui|{for device in row{let serial=&device.serial;let session_running=self.sessions.contains_key(serial);let run=self.runs.get(serial);
     let card_response=ui.allocate_ui_with_layout(egui::vec2(width,ui.available_height()),egui::Layout::top_down(egui::Align::Center),|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{ui.set_width(width-16.0);let aspect=self.textures.get(serial).map(|t|t.aspect_ratio()).unwrap_or(0.5);let h=((width-24.0)/aspect).min(520.0);
      if let Some(texture)=self.textures.get(serial){let pixels=texture.size();let response=ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width-24.0,h)).sense(egui::Sense::click_and_drag()));let inspect=*self.inspect.entry(serial.clone()).or_insert(Inspect::None);if inspect==Inspect::Point&&response.clicked(){if let Some(pos)=response.interact_pointer_pos(){self.points.insert(serial.clone(),screen_to_pixel(pos,response.rect,pixels));}}
-      if inspect==Inspect::Region{if response.drag_started(){if let Some(pos)=response.interact_pointer_pos(){self.drag_starts.insert(serial.clone(),pos);}}if let(Some(start),Some(current))=(self.drag_starts.get(serial).copied(),response.interact_pointer_pos()){let rect=egui::Rect::from_two_pos(start,current).intersect(response.rect);ui.painter().rect_stroke(rect,0.0_f32,egui::Stroke::new(2.0_f32,egui::Color32::LIGHT_GREEN),egui::StrokeKind::Inside);}if response.drag_stopped(){if let(Some(start),Some(end))=(self.drag_starts.remove(serial),response.interact_pointer_pos()){let(a,b)=(screen_to_pixel(start,response.rect,pixels),screen_to_pixel(end,response.rect,pixels));let(x1,x2)=(a.0.min(b.0),a.0.max(b.0));let(y1,y2)=(a.1.min(b.1),a.1.max(b.1));if x2>x1&&y2>y1{let path=self.paths.entry(serial.clone()).or_insert_with(||default_template_name(serial)).clone();let _=commands.try_send(Command::SaveRegion(serial.clone(),path,x1,y1,x2,y2));}}}}
+      if inspect==Inspect::Region{if response.drag_started(){if let Some(pos)=response.interact_pointer_pos(){self.drag_starts.insert(serial.clone(),pos);}}if let(Some(start),Some(current))=(self.drag_starts.get(serial).copied(),response.interact_pointer_pos()){let rect=egui::Rect::from_two_pos(start,current).intersect(response.rect);ui.painter().rect_stroke(rect,0.0_f32,egui::Stroke::new(2.0_f32,egui::Color32::LIGHT_GREEN),egui::StrokeKind::Inside);}if response.drag_stopped(){if let(Some(start),Some(end))=(self.drag_starts.remove(serial),response.interact_pointer_pos()){let(a,b)=(screen_to_pixel(start,response.rect,pixels),screen_to_pixel(end,response.rect,pixels));let(x1,x2)=(a.0.min(b.0),a.0.max(b.0));let(y1,y2)=(a.1.min(b.1),a.1.max(b.1));if x2>x1&&y2>y1{let path=self.paths.entry(serial.clone()).or_insert_with(||default_template_name(serial)).clone();if let Some(capture)=self.sessions.get(serial){let _=commands.try_send(Command::SaveRegion(RegionSelection {serial:serial.clone(),session_id:capture.session_id.clone(),path,frame_size:[pixels[0] as u32,pixels[1] as u32],bounds:[x1,y1,x2,y2]}));}}}}}
      }else{ui.allocate_ui(egui::vec2(width-24.0,h.min(360.0)),|ui|{ui.centered_and_justified(|ui|{ui.label(if session_running{"等待视频帧"}else{"会话自动启动中"});});});}
      ui.horizontal(|ui|{ui.strong(device.model.as_deref().unwrap_or(serial));ui.label(if device.wireless{"无线"}else{"USB"});ui.label(if session_running{"● 会话运行中"}else{"○ 会话自动启动中"});});ui.small(format!("{} · {}",serial,device.state));
      ui.horizontal_wrapped(|ui|{if !session_running{ui.label("会话自动启动中");}else if ui.button("停止会话").clicked(){let _=commands.try_send(Command::StopSession(serial.clone()));}let mode=self.modes.entry(serial.clone()).or_insert(Mode::FiveSeconds);egui::ComboBox::from_id_salt(format!("mode-{serial}")).selected_text(match mode{Mode::Realtime=>"实时预览",Mode::FiveSeconds=>"五秒一图",Mode::Off=>"关闭预览"}).show_ui(ui,|ui|{for(value,label)in[(Mode::Realtime,"实时预览"),(Mode::FiveSeconds,"五秒一图"),(Mode::Off,"关闭预览")]{if ui.selectable_value(mode,value,label).changed(){let _=commands.try_send(Command::SetMode(serial.clone(),value));}}});});
-     if let Some(metric)=self.metrics.get(serial){ui.small(format!("解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS｜均值 {:.1}ms · P50 {:.1} · P95 {:.1} · 脚本丢帧 {} · 预览丢帧 {} · 重检 {} · 发布 {}μs · 输入 {}μs（失败 {}）· 视频错误 {} · 帧序 {} · {} 租约 {}",metric.decoded_fps,metric.preview_fps,metric.script_fps,metric.average_script_ms,metric.script_p50_ms,metric.script_p95_ms,metric.dropped_script_frames,metric.preview_dropped_frames,metric.script_rescans,metric.last_publish_us,metric.last_input_us,metric.input_failures,metric.video_packet_errors+metric.video_decode_errors,metric.latest_frame_seq,metric.activity_state,metric.preview_leases));ui.horizontal_wrapped(|ui|{let mut script_profile=metric.profile.clone();egui::ComboBox::from_id_salt(format!("script-profile-{serial}")).selected_text(format!("脚本：{}",script_profile)).show_ui(ui,|ui|{for(value,label)in[("auto","自动"),("eco","节能"),("balanced","均衡"),("realtime","实时")]{if ui.selectable_value(&mut script_profile,value.to_owned(),label).changed(){let _=commands.try_send(Command::SetScriptProfile(serial.clone(),value.to_owned()));}}});let mut preview_profile=metric.preview_profile.clone();egui::ComboBox::from_id_salt(format!("preview-profile-{serial}")).selected_text(format!("预览：{}",preview_profile)).show_ui(ui,|ui|{for(value,label)in[("auto","自动"),("eco","节能"),("balanced","均衡"),("realtime","实时")]{if ui.selectable_value(&mut preview_profile,value.to_owned(),label).changed(){let _=commands.try_send(Command::SetPreviewProfile(serial.clone(),value.to_owned()));}}});});}
+     if let Some(metric)=self.metrics.get(&device.device_id){ui.small(format!("解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS｜均值 {:.1}ms · P50 {:.1} · P95 {:.1} · 脚本丢帧 {} · 预览丢帧 {} · 重检 {} · 发布 {}μs · 输入 {}μs（失败 {}）· 视频错误 {} · 帧序 {} · {} 租约 {}",metric.decoded_fps,metric.preview_fps,metric.script_fps,metric.average_script_ms,metric.script_p50_ms,metric.script_p95_ms,metric.dropped_script_frames,metric.preview_dropped_frames,metric.script_rescans,metric.last_publish_us,metric.last_input_us,metric.input_failures,metric.video_packet_errors+metric.video_decode_errors,metric.latest_frame_seq,metric.activity_state,metric.preview_leases));}
+     ui.horizontal_wrapped(|ui| {
+         // An encoder may reject a high preset. Keep selection available on
+         // online devices even if no capture session (or metrics) exists.
+         let capture = self.sessions.get(serial);
+         let enabled = device.state == "device" && run.is_none()
+             && capture.is_none_or(|capture| !capture.script_active);
+         ui.add_enabled_ui(enabled, |ui| {
+             let mut selected = capture.map(|capture| capture.profile.clone()).unwrap_or_default();
+             egui::ComboBox::from_id_salt(format!("capture-profile-{serial}"))
+                 .selected_text(capture.map(CaptureInfo::label).unwrap_or_else(|| "采集：选择档位".into()))
+                 .show_ui(ui, |ui| {
+                     for (value, label) in [("eco", "节能"), ("balanced", "均衡"), ("realtime", "实时")] {
+                         if ui.selectable_value(&mut selected, value.to_owned(), label).changed() {
+                             let _ = commands.try_send(Command::SetCaptureProfile(serial.clone(), value.to_owned()));
+                         }
+                     }
+                 });
+         });
+         if let Some(metric) = self.metrics.get(&device.device_id) {
+             let mut preview_profile = metric.preview_profile.clone();
+             egui::ComboBox::from_id_salt(format!("preview-profile-{serial}"))
+                 .selected_text(format!("预览：{}", preview_profile))
+                 .show_ui(ui, |ui| {
+                     for (value, label) in [("auto", "自动"), ("eco", "节能"), ("balanced", "均衡"), ("realtime", "实时")] {
+                         if ui.selectable_value(&mut preview_profile, value.to_owned(), label).changed() {
+                             let _ = commands.try_send(Command::SetPreviewProfile(serial.clone(), value.to_owned()));
+                         }
+                     }
+                 });
+         }
+     });
      ui.horizontal_wrapped(|ui|{let inspect=self.inspect.entry(serial.clone()).or_insert(Inspect::None);if ui.selectable_label(*inspect==Inspect::Point,"点选坐标").clicked(){*inspect=if *inspect==Inspect::Point{Inspect::None}else{Inspect::Point};}if ui.selectable_label(*inspect==Inspect::Region,"框选模板").clicked(){*inspect=if *inspect==Inspect::Region{Inspect::None}else{Inspect::Region};}if let Some((x,y))=self.points.get(serial){ui.label(format!("坐标：{x}, {y}"));}});
      ui.horizontal(|ui|{ui.label("保存位置");ui.add(egui::TextEdit::singleline(self.paths.entry(serial.clone()).or_insert_with(||default_template_name(serial))).id_source(("template-path",serial)));});
-     ui.separator();ui.horizontal_wrapped(|ui|{let default=self.scripts.first().cloned().unwrap_or_default();let choice=self.selected.entry(serial.clone()).or_insert(default);egui::ComboBox::from_id_salt(format!("script-{serial}")).selected_text(if choice.is_empty(){"无可用脚本"}else{choice.as_str()}).show_ui(ui,|ui|{for name in &self.scripts{ui.selectable_value(choice,name.clone(),name);}});if let Some(active)=run{ui.colored_label(if active.stalled{egui::Color32::LIGHT_RED}else{egui::Color32::LIGHT_GREEN},format!("{} {}",if active.stalled{"⚠ 疑似卡顿"}else{"●"},active.name.as_deref().unwrap_or("脚本"))).on_hover_text(format!("运行 ID: {}",active.run_id));if ui.button("停止脚本").clicked(){let _=commands.try_send(Command::StopScript(serial.clone()));}}else{let enabled=session_running&&!choice.is_empty();if ui.add_enabled(enabled,egui::Button::new("运行脚本")).clicked(){let _=commands.try_send(Command::RunScript(serial.clone(),choice.clone()));}}});
+     ui.separator();ui.horizontal_wrapped(|ui|{let default=self.scripts.first().cloned().unwrap_or_default();let choice=self.selected.entry(serial.clone()).or_insert(default);egui::ComboBox::from_id_salt(format!("script-{serial}")).selected_text(if choice.is_empty(){"无可用脚本"}else{choice.as_str()}).show_ui(ui,|ui|{for name in &self.scripts{ui.selectable_value(choice,name.clone(),name);}});if let Some(active)=run{ui.colored_label(if active.stalled{egui::Color32::LIGHT_RED}else{egui::Color32::LIGHT_GREEN},format!("{} {}",if active.stalled{"⚠ 疑似卡顿"}else{"●"},active.name.as_deref().unwrap_or("脚本"))).on_hover_text(format!("运行 ID: {}",active.run_id));if ui.button("停止脚本").clicked(){let _=commands.try_send(Command::StopScript(serial.clone()));}}else{let enabled=device.state=="device"&&!choice.is_empty();if ui.add_enabled(enabled,egui::Button::new("运行脚本")).clicked(){let _=commands.try_send(Command::RunScript(serial.clone(),choice.clone()));}}});
     });});if card_response.response.rect.intersects(ui.clip_rect()){visible_serials.lock().unwrap().serials.insert(serial.clone());}}});ui.add_space(10.0);}
   });});
         visible_serials.lock().unwrap().ready = true;
@@ -613,6 +735,7 @@ fn spawn_backend(
         let mut modes: HashMap<String, (Mode, Instant)> = HashMap::new();
         let mut preview_profiles: HashMap<String, String> = HashMap::new();
         let mut streams: HashMap<String, Arc<AtomicBool>> = HashMap::new();
+        let mut session_ids: HashMap<String, String> = HashMap::new();
         let mut state_etag: Option<String> = None;
         let mut frame_etags: HashMap<String, String> = HashMap::new();
         loop {
@@ -639,9 +762,23 @@ fn spawn_backend(
                                 .iter()
                                 .map(|session| session.serial.clone())
                                 .collect::<Vec<_>>();
+                            let new_ids = session_snapshots.iter()
+                                .map(|session| (session.serial.clone(), session.session_id.clone()))
+                                .collect::<HashMap<_, _>>();
+                            for (serial, old_id) in &session_ids {
+                                if new_ids.get(serial) != Some(old_id) {
+                                    if let Some(token) = streams.remove(serial) {
+                                        token.store(false, Ordering::Relaxed);
+                                    }
+                                    frame_etags.remove(serial);
+                                    modes.remove(serial);
+                                }
+                            }
+                            session_ids = new_ids;
                             for session in &session_snapshots {
                                 let mode = match session.preview_mode.as_str() {
                                     "off" => Mode::Off,
+                                    "realtime" => Mode::Realtime,
                                     "five_seconds" => Mode::FiveSeconds,
                                     _ => Mode::FiveSeconds,
                                 };
@@ -653,13 +790,16 @@ fn spawn_backend(
                             latest_frames
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .retain(|serial, _| se.contains(serial));
+                                .retain(|serial, frame| session_ids.get(serial) == Some(&frame.session_id));
                             preview_profiles.retain(|serial, _| se.contains(serial));
                             frame_etags.retain(|serial, _| se.contains(serial));
-                            let _ = events.try_send(Event::Devices(d));
-                            let _ = events.try_send(Event::Scripts(sc));
-                            let _ = events.try_send(Event::Runs(r));
-                            let _ = events.try_send(Event::Sessions(se));
+                            for event in [Event::Devices(d), Event::Scripts(sc), Event::Runs(r), Event::Sessions(session_snapshots)] {
+                                if events.try_send(event).is_err() {
+                                    // A missed bounded-channel snapshot must
+                                    // be retried instead of retained by ETag.
+                                    state_etag = None;
+                                }
+                            }
                             let _ = events.try_send(Event::Status("后端运行中".into()));
                         }
                         Ok(None) => {}
@@ -701,26 +841,30 @@ fn spawn_backend(
                         .json(&serde_json::json!({"endpoint":endpoint,"code":code}))
                         .send()
                         .and_then(|response| response.error_for_status())
-                        .and_then(|response| response.json::<Vec<Device>>());
+                        .and_then(|response| response.json::<PairResult>());
                     match result {
-                        Ok(devices) => {
-                            let _ = events.try_send(Event::Devices(devices));
-                            let _ = events.try_send(Event::PairingFinished(Ok(())));
+                        Ok(result) => {
+                            let _ = events.try_send(Event::Devices(result.devices));
+                            let _ = events.try_send(Event::PairingFinished(Ok(result.connected)));
                         }
                         Err(error) => {
                             let _ = events.try_send(Event::PairingFinished(Err(error.to_string())));
                         }
                     }
                 }
-                Ok(Command::SetScriptProfile(serial, profile)) => {
-                    let result = post(
-                        &client,
-                        &format!("{api}/sessions/{}/script-profile", url(&serial)),
-                        serde_json::json!({"profile":profile}),
-                    );
-                    if let Err(e) = result {
-                        let _ = events.try_send(Event::Status(format!("脚本性能设置失败：{e}")));
-                    }
+                Ok(Command::SetCaptureProfile(serial, profile)) => {
+                    let result = client
+                        .post(format!("{api}/sessions/{}/capture-profile", url(&serial)))
+                        .timeout(Duration::from_secs(45))
+                        .json(&serde_json::json!({"profile":profile}))
+                        .send()
+                        .and_then(|response| response.error_for_status());
+                    let message = match result {
+                        Ok(_) => "采集档位已更新".into(),
+                        Err(error) => format!("采集切换失败：{error}"),
+                    };
+                    let _ = events.try_send(Event::Status(message));
+                    state_etag = None;
                 }
                 Ok(Command::SetPreviewProfile(serial, profile)) => {
                     let result = post(
@@ -764,26 +908,28 @@ fn spawn_backend(
                     let _ = client.post(format!("{api}/scripts/stop-all")).send();
                 }
                 Ok(Command::RunScript(serial, name)) => {
-                    let result = post(
-                        &client,
-                        &format!("{api}/scripts/run-named"),
-                        serde_json::json!({"serial":serial,"name":name}),
-                    );
+                    let result = client
+                        .post(format!("{api}/scripts/run-named"))
+                        .timeout(Duration::from_secs(60))
+                        .json(&serde_json::json!({"serial":serial,"name":name}))
+                        .send()
+                        .and_then(|response| response.error_for_status());
                     let status = match result {
-                        Ok(()) => format!("{serial} 脚本已启动"),
+                        Ok(_) => format!("{serial} 脚本已启动"),
                         Err(error) => format!("脚本启动失败：{error}"),
                     };
                     let _ = events.try_send(Event::Status(status));
+                    state_etag = None;
                 }
                 Ok(Command::StopScript(serial)) => {
                     let _ = client
                         .post(format!("{api}/scripts/devices/{}/stop", url(&serial)))
                         .send();
                 }
-                Ok(Command::SaveRegion(serial, path, x1, y1, x2, y2)) => {
+                Ok(Command::SaveRegion(RegionSelection { serial, session_id, path, frame_size: [frame_width, frame_height], bounds: [x1, y1, x2, y2] })) => {
                     match client
                         .post(format!("{api}/sessions/{}/regions", url(&serial)))
-                        .json(&serde_json::json!({"path":path,"x1":x1,"y1":y1,"x2":x2,"y2":y2}))
+                        .json(&serde_json::json!({"session_id":session_id,"frame_width":frame_width,"frame_height":frame_height,"path":path,"x1":x1,"y1":y1,"x2":x2,"y2":y2}))
                         .send()
                         .and_then(|r| r.error_for_status())
                         .and_then(|r| r.json::<serde_json::Value>())
@@ -854,6 +1000,10 @@ fn spawn_backend(
                     spawn_preview_ws(
                         api.clone(),
                         serial.clone(),
+                        match session_ids.get(serial) {
+                            Some(id) => id.clone(),
+                            None => continue,
+                        },
                         latest_frames.clone(),
                         token.clone(),
                         ctx.clone(),
@@ -874,6 +1024,18 @@ fn spawn_backend(
                     }
                     if let Ok(response) = request.send() {
                         if response.status().as_u16() != 304 {
+                            let session_id = response
+                                .headers()
+                                .get("x-scrcpyforge-session-id")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned);
+                            let Some(session_id) =
+                                session_id.filter(|id| session_ids.get(serial) == Some(id))
+                            else {
+                                state_etag = None;
+                                *last = Instant::now();
+                                continue;
+                            };
                             let etag = response
                                 .headers()
                                 .get(reqwest::header::ETAG)
@@ -884,6 +1046,7 @@ fn spawn_backend(
                                     if store_latest_frame(
                                         &latest_frames,
                                         serial.clone(),
+                                        session_id,
                                         bytes.to_vec(),
                                     ) && viewport_active(&ctx)
                                     {
@@ -905,6 +1068,7 @@ fn spawn_backend(
 fn spawn_preview_ws(
     api: String,
     serial: String,
+    session_id: String,
     latest_frames: LatestFrames,
     running: Arc<AtomicBool>,
     ctx: Context,
@@ -932,7 +1096,17 @@ fn spawn_preview_ws(
                     .insert(reqwest::header::AUTHORIZATION.as_str(), value);
             }
         }
-        if let Ok((mut socket, _)) = tungstenite::connect(request) {
+        if let Ok((mut socket, response)) = tungstenite::connect(request) {
+            if response
+                .headers()
+                .get("x-scrcpyforge-session-id")
+                .and_then(|value| value.to_str().ok())
+                != Some(session_id.as_str())
+            {
+                let _ = socket.close(None);
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
             if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             }
@@ -942,6 +1116,7 @@ fn spawn_preview_ws(
                         if store_latest_frame(
                             &latest_frames,
                             serial.clone(),
+                            session_id.clone(),
                             message.into_data().to_vec(),
                         ) && viewport_active(&ctx)
                         {
@@ -1057,6 +1232,7 @@ mod tests {
     fn keeps_only_latest_frame_per_device() {
         let frames = LatestFrames::default();
         let frame = |value| DecodedFrame {
+            session_id: "session".into(),
             size: [1, 1],
             rgba: vec![value, 0, 0, 255],
         };

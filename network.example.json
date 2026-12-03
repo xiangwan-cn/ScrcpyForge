@@ -1,0 +1,7 @@
+{
+  "lan": {
+    "enabled": false,
+    "hostname": "workstation.local",
+    "token": "replace-with-a-private-token"
+  }
+}

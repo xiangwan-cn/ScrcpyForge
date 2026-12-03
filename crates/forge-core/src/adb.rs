@@ -84,8 +84,8 @@ impl Adb {
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_secs(15));
-        let child = command
-            .spawn()
+        let child = spawn_adb(&mut command)
+            .await
             .with_context(|| format!("failed to execute {}", self.program))?;
         let output = tokio::time::timeout(timeout, wait_child_output_limited(child))
             .await
@@ -107,6 +107,11 @@ impl Adb {
         let mut all = target.selector().to_vec();
         all.extend_from_slice(args);
         self.output(&all).await
+    }
+
+    pub async fn display_size(&self, target: &AdbTarget) -> Result<(u32, u32)> {
+        let output = self.output_for(target, &["shell", "wm", "size"]).await?;
+        parse_display_size(&output).context("could not determine Android display size")
     }
 
     /// Probe only already-authorized transports. Missing/placeholder serials
@@ -181,8 +186,8 @@ impl Adb {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
+        let mut child = spawn_adb(&mut command)
+            .await
             .with_context(|| format!("failed to execute {}", self.program))?;
         let mut stdin = child
             .stdin
@@ -291,6 +296,47 @@ impl Adb {
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         self.output_for(target, &refs).await.map(|_| ())
     }
+}
+
+fn parse_display_size(output: &[u8]) -> Option<(u32, u32)> {
+    let mut physical = None;
+    let mut overridden = None;
+    for line in String::from_utf8_lossy(output).lines() {
+        let Some((label, size)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let Some((width, height)) = size.trim().split_once('x') else {
+            continue;
+        };
+        let (Ok(width), Ok(height)) = (width.trim().parse::<u32>(), height.trim().parse::<u32>())
+        else {
+            continue;
+        };
+        if width == 0 || height == 0 {
+            continue;
+        }
+        match label.trim() {
+            "Physical size" => physical = Some((width, height)),
+            "Override size" => overridden = Some((width, height)),
+            _ => {}
+        }
+    }
+    overridden.or(physical)
+}
+
+// A concurrent updater (or a just-created test fixture inherited across
+// fork) can briefly hold the executable open for writing. Retry only a
+// failed exec, never a command that has actually started.
+async fn spawn_adb(command: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..3 {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+    command.spawn()
 }
 
 async fn wait_child_output_limited(
@@ -628,6 +674,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_size_prefers_logical_override() {
+        assert_eq!(
+            parse_display_size(b"Physical size: 1080x2412\nOverride size: 720x1608\n"),
+            Some((720, 1608))
+        );
+        assert_eq!(
+            parse_display_size(b"Physical size: 1920x1080\n"),
+            Some((1920, 1080))
+        );
+        assert_eq!(parse_display_size(b"Physical size: 0x1080\n"), None);
+    }
+
+    #[test]
     fn parses_long_device_line() {
         let item = parse_device("192.168.1.2:5555 device product:foo model:Pixel_8 transport_id:4")
             .unwrap();
@@ -743,7 +802,18 @@ two _adb-tls-connect._tcp [fe80::1]:4000\n";
         let adb = Adb {
             program: script.to_string_lossy().into_owned(),
         };
+        // Deliberately reproduce a transient ETXTBSY instead of leaving the
+        // concurrent fixture creation race to scheduler luck.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let release_writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            drop(writer);
+        });
         let result = adb.pair("192.168.1.2:37123", "123456").await;
+        release_writer.await.unwrap();
         let _ = std::fs::remove_file(script);
         result.unwrap();
     }

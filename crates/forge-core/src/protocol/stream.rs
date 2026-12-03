@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -51,23 +49,6 @@ pub struct PacketReader {
     /// Keep the most recent codec config so a decoder that was recreated after
     /// an idle gap can initialize from the next keyframe.
     last_config: Option<Vec<u8>>,
-    /// Keep a complete keyframe as a resume anchor. A suspended session may
-    /// discard all delta packets while the device encoder does not emit a new
-    /// IDR for several seconds; replaying this bounded packet lets FFmpeg
-    /// recover immediately when demand returns.
-    last_keyframe: Option<(Arc<Vec<u8>>, i64)>,
-}
-
-impl PacketReader {
-    pub fn take_last_keyframe(&mut self) -> Option<(Vec<u8>, i64)> {
-        self.last_keyframe
-            .take()
-            .map(|(data, pts_us)| ((*data).clone(), pts_us))
-    }
-
-    pub fn last_keyframe(&self) -> Option<(Arc<Vec<u8>>, i64)> {
-        self.last_keyframe.clone()
-    }
 }
 
 impl PacketReader {
@@ -87,7 +68,6 @@ impl PacketReader {
                 // resumed decoder accept frames with the wrong dimensions.
                 self.pending_config = None;
                 self.last_config = None;
-                self.last_keyframe = None;
                 return Ok(StreamPacket::Session {
                     width: u32::from_be_bytes(header[4..8].try_into().unwrap()),
                     height: u32::from_be_bytes(header[8..12].try_into().unwrap()),
@@ -128,9 +108,6 @@ impl PacketReader {
             }
             let keyframe = flags & FLAG_KEYFRAME != 0;
             let pts_us = (flags & PTS_MASK) as i64;
-            if keyframe {
-                self.last_keyframe = Some((Arc::new(data.clone()), pts_us));
-            }
             return Ok(StreamPacket::Media {
                 pts_us: Some(pts_us),
                 keyframe,
@@ -201,6 +178,44 @@ mod tests {
         };
         assert_eq!(first_data, vec![1, 2, 3, 4]);
         assert_eq!(second_data, vec![1, 2, 5, 6]);
-        assert_eq!(reader.take_last_keyframe(), Some((vec![1, 2, 5, 6], 43)));
+    }
+
+    #[tokio::test]
+    async fn session_header_invalidates_the_previous_codec_configuration() {
+        let mut bytes = Vec::new();
+        bytes.extend(FLAG_CONFIG.to_be_bytes());
+        bytes.extend(2u32.to_be_bytes());
+        bytes.extend([1, 2]);
+        bytes.extend((FLAG_KEYFRAME | 1).to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.push(3);
+        let mut header = FLAG_SESSION.to_be_bytes().to_vec();
+        header[4..8].copy_from_slice(&64u32.to_be_bytes());
+        header.extend(32u32.to_be_bytes());
+        bytes.extend(header);
+        bytes.extend(FLAG_CONFIG.to_be_bytes());
+        bytes.extend(2u32.to_be_bytes());
+        bytes.extend([4, 5]);
+        bytes.extend((FLAG_KEYFRAME | 2).to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.push(6);
+        let mut reader = PacketReader::default();
+        let mut source = bytes.as_slice();
+        assert!(
+            matches!(reader.read(&mut source, Codec::H264).await.unwrap(),
+            StreamPacket::Media { data, .. } if data == vec![1,2,3])
+        );
+        assert!(matches!(
+            reader.read(&mut source, Codec::H264).await.unwrap(),
+            StreamPacket::Session {
+                width: 64,
+                height: 32,
+                ..
+            }
+        ));
+        assert!(
+            matches!(reader.read(&mut source, Codec::H264).await.unwrap(),
+            StreamPacket::Media { keyframe:true, data, .. } if data == vec![4,5,6])
+        );
     }
 }

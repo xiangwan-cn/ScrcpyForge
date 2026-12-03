@@ -11,6 +11,10 @@
 -- search; deleting that device's state file is the explicit reset.
 local engines = {}
 local MAX_ENGINES = 16
+-- All engines in this Lua worker write the same device-scoped state file.
+-- Keep one shared map so a later engine cannot overwrite another engine's
+-- learned regions with the snapshot it loaded at registration time.
+local shared_persistent_states = nil
 
 local function bounded(value, fallback, low, high, label)
     if value == nil then return fallback end
@@ -26,12 +30,21 @@ local function enabled(target, frame)
 end
 
 local function clamp_roi(roi, frame)
-    if roi == nil then return nil end
+    if type(roi) ~= "table" then return nil end
     local width, height = tonumber(frame.width) or 0, tonumber(frame.height) or 0
-    local x1 = math.max(0, math.min(width, math.floor(roi[1] or 0)))
-    local y1 = math.max(0, math.min(height, math.floor(roi[2] or 0)))
-    local x2 = math.max(0, math.min(width, math.floor(roi[3] or width)))
-    local y2 = math.max(0, math.min(height, math.floor(roi[4] or height)))
+    local function coordinate(value, fallback, limit)
+        if value == nil then value = fallback end
+        value = tonumber(value)
+        if not value or value ~= value or value == math.huge or value == -math.huge then
+            return nil
+        end
+        return math.max(0, math.min(limit, math.floor(value)))
+    end
+    local x1 = coordinate(roi[1], 0, width)
+    local y1 = coordinate(roi[2], 0, height)
+    local x2 = coordinate(roi[3], width, width)
+    local y2 = coordinate(roi[4], height, height)
+    if not x1 or not y1 or not x2 or not y2 then return nil end
     if x2 <= x1 or y2 <= y1 then return nil end
     return {x1, y1, x2, y2}
 end
@@ -199,6 +212,14 @@ local function reset_track(track)
 end
 
 local function update_track(track, match, frame, now, tracking)
+    if tracking.enabled == false then
+        track.last_match = match
+        track.last_confidence = match.confidence or 0
+        track.last_seen_ms = now
+        track.miss_count = 0
+        track.absent_count = 0
+        return false, false
+    end
     local needed = tracking.stable_hits or 3
     local history_length = math.max(needed, tracking.stable_history or needed)
     local invalidated = false
@@ -345,8 +366,8 @@ local function new_engine(config)
     assert(type(config.targets) == "table" and #config.targets > 0,
         "vision.targets must not be empty")
     assert(#config.targets <= 64, "vision.targets may contain at most 64 targets")
-    local tracking = type(config.tracking) == "table" and config.tracking or {}
-    if config.tracking == true then tracking.enabled = true end
+    local tracking = type(config.tracking) == "table" and config.tracking or
+        {enabled = config.tracking ~= false}
     config.interval_ms = bounded(config.interval_ms, nil, 0, 60000, "interval_ms")
     config.after_match_ms = bounded(config.after_match_ms, 0, 0, 600000, "after_match_ms")
     config.cooldown_ms = bounded(config.cooldown_ms, 0, 0, 600000, "cooldown_ms")
@@ -369,7 +390,13 @@ local function new_engine(config)
         forge._set_rescan_interval_ms(config.rescan_interval_ms or 0)
     end
 
-    local states = tracking.persistence and load_persistent_states() or {}
+    local states = {}
+    if tracking.enabled ~= false and tracking.persistence then
+        if shared_persistent_states == nil then
+            shared_persistent_states = load_persistent_states()
+        end
+        states = shared_persistent_states
+    end
     local engine = {
         config = config,
         tracks = {},
@@ -401,6 +428,7 @@ local function new_engine(config)
         idle_backoff_ms = 0,
         last_full_scan_ms = -math.huge,
         frame_size = nil,
+        video_epoch = nil,
     }
 
     for i, target in ipairs(config.targets) do
@@ -416,7 +444,7 @@ local function new_engine(config)
         target.rearm = target.rearm or "disappear"
         assert(target.rearm == "disappear" or target.rearm == "timer",
             "vision target rearm must be 'disappear' or 'timer'")
-        target.cooldown_ms = bounded(target.cooldown_ms, 0, 0, 600000,
+        target.cooldown_ms = bounded(target.cooldown_ms, config.cooldown_ms, 0, 600000,
             "target.cooldown_ms")
         target.action_delay_ms = bounded(target.action_delay_ms,
             config.action_delay_ms or 0, 0, 600000, "target.action_delay_ms")
@@ -451,7 +479,9 @@ local function new_engine(config)
     end
 
     local function restore_persisted(track, frame)
-        if not tracking.persistence or not track.persisted_record then return false end
+        if tracking.enabled == false or not tracking.persistence or not track.persisted_record then
+            return false
+        end
         local record = track.persisted_record
         if record.frame_width ~= tonumber(frame.width) or
             record.frame_height ~= tonumber(frame.height) then
@@ -469,7 +499,9 @@ local function new_engine(config)
     end
 
     local function persist_track(track, match, frame)
-        if not tracking.persistence or not track.persistent_roi then return end
+        if tracking.enabled == false or not tracking.persistence or not track.persistent_roi then
+            return
+        end
         local template_width = math.max(1, math.floor(tonumber(match.w) or 1))
         local template_height = math.max(1, math.floor(tonumber(match.h) or 1))
         local record = {
@@ -488,11 +520,14 @@ local function new_engine(config)
     function engine:process(frame)
         local now = forge.monotonic_ms()
         local frame_seq = tonumber(frame.frame_seq or 0) or 0
+        local video_epoch = tonumber(frame.video_epoch or 0) or 0
         -- Do not reject duplicate frame_seq or equal scene signatures. Static
         -- screens and repeated decoded frames are valid matching opportunities.
         local cfg, targets = self.config, self.config.targets
         local geometry_changed = self.frame_size == nil or
             self.frame_size[1] ~= frame.width or self.frame_size[2] ~= frame.height
+        local stream_changed = self.video_epoch ~= nil and self.video_epoch ~= video_epoch
+        self.video_epoch = video_epoch
         if geometry_changed then
             self.frame_size = {frame.width, frame.height}
             for _, track in ipairs(self.tracks) do
@@ -502,15 +537,30 @@ local function new_engine(config)
                 restore_persisted(track, frame)
             end
             self.track_resets = self.track_resets + 1
+        elseif stream_changed then
+            -- A reset may keep the same geometry but interrupts visual
+            -- continuity. Retain learned positions and successful cooldowns,
+            -- not pending confirmations from the old reference chain.
+            for _, track in ipairs(self.tracks) do
+                track.pending_match = nil
+                track.pending_action_at = 0
+                track.absent_count = 0
+                if not track.persistent_roi then
+                    track.history = {}
+                    track.stable_count = 0
+                end
+            end
         end
 
-        -- Complete delayed clicks before processing this frame. A delayed
-        -- action is not a match cooldown: matches continue during the 500 ms
-        -- pre-click delay and refresh the stored center.
+        -- Complete delayed clicks only after matching this frame. A target
+        -- that disappeared, became disabled or moved must never be clicked
+        -- at the center saved by an earlier callback.
         local selected = nil
         local function finish_pending(target, track)
-            if not track.pending_match or now < track.pending_action_at or
-                not enabled(target, frame) then
+            if not track.pending_match or now < track.pending_action_at then return end
+            if not enabled(target, frame) then
+                track.pending_match = nil
+                track.pending_action_at = 0
                 return
             end
             local pending = track.pending_match
@@ -523,7 +573,7 @@ local function new_engine(config)
                 forge.log(string.format("目标 %s 动作失败：%s", target.name, tostring(did_action)))
             elseif did_action then
                 local cooldown = target.cooldown_ms or cfg.cooldown_ms or 0
-                track.next_action_ms = now + cooldown
+                track.next_action_ms = forge.monotonic_ms() + cooldown
                 track.wait_until_ms = track.next_action_ms
                 if target.rearm == "disappear" then track.armed = false end
                 track.last_decision = "hit"
@@ -540,17 +590,19 @@ local function new_engine(config)
                 track.last_decision = "matched_no_action"
             end
         end
-        for i, target in ipairs(targets) do
-            finish_pending(target, self.tracks[i])
-        end
-
         local plans, groups = {}, {}
         local any_global_scan = false
         for i, target in ipairs(targets) do
             local active = enabled(target, frame)
             local track = self.tracks[i]
             local threshold = target.threshold or cfg.threshold or 0.8
-            local configured_roi = clamp_roi(target.roi or cfg.roi, frame)
+            local requested_roi = target.roi
+            if requested_roi == nil then requested_roi = cfg.roi end
+            local configured_roi = clamp_roi(requested_roi, frame)
+            -- An explicitly configured rectangle that no longer intersects
+            -- the frame is a disabled search, not permission to search the
+            -- entire screen or a previously learned region.
+            local invalid_roi = requested_roi ~= nil and configured_roi == nil
             local tracking_enabled = tracking.enabled ~= false
             local roi = configured_roi or (tracking_enabled and track.persistent_roi or nil)
             local scan_mode = roi and "roi" or "global"
@@ -558,7 +610,12 @@ local function new_engine(config)
             -- A successful action owns the wait window. No target matching is
             -- performed during that window; disappear rearm resumes probing
             -- after the cooldown and then requires the configured misses.
-            local skip = not active or waiting_after_action
+            local skip = not active or waiting_after_action or invalid_roi
+            if not active or invalid_roi then
+                track.pending_match = nil
+                track.pending_action_at = 0
+                if invalid_roi then track.last_decision = "invalid_roi" end
+            end
             local scan_mode_for_stats = scan_mode
             if waiting_after_action then scan_mode_for_stats = "wait" end
             if not skip then
@@ -640,10 +697,12 @@ local function new_engine(config)
                 local was_locked = track.locked
                 local locked, invalidated = update_track(track, match, frame, now, tracking)
                 if invalidated then
-                    states[track.identity] = nil
                     track.persisted_record = nil
-                    if save_persistent_states(states) then
-                        self.persisted_saves = self.persisted_saves + 1
+                    if tracking.enabled ~= false and tracking.persistence then
+                        states[track.identity] = nil
+                        if save_persistent_states(states) then
+                            self.persisted_saves = self.persisted_saves + 1
+                        end
                     end
                 end
                 if not was_locked and locked then
@@ -668,6 +727,10 @@ local function new_engine(config)
                     track.last_decision = delay > 0 and "action_delay" or "action_pending"
                 end
             else
+                -- A delayed action requires a positive match on the due
+                -- frame, not merely a positive match some time in the past.
+                track.pending_match = nil
+                track.pending_action_at = 0
                 self.below_threshold = self.below_threshold + 1
                 if not track.armed then self.rearm_suppressed = self.rearm_suppressed + 1 end
                 track.last_decision = track.persistent_roi and "roi_miss" or
@@ -701,16 +764,14 @@ local function new_engine(config)
             ::continue::
         end
 
-        -- A zero-delay action is queued by the match phase above. Complete it
-        -- now so the declarative API remains synchronous for that mode.
+        -- Both zero-delay and delayed actions use the newest verified center.
         for i, target in ipairs(targets) do
             finish_pending(target, self.tracks[i])
         end
 
-        local recommended_interval = forge.recommended_interval_ms and
-            forge.recommended_interval_ms() or 16
-        local interval = cfg.interval_ms or recommended_interval
-        if interval <= 0 then interval = 16 end
+        -- Frame delivery already follows the fixed capture cadence. Do not
+        -- apply an independent script profile or a second frame-rate gate.
+        local interval = cfg.interval_ms or 0
         if selected and cfg.after_match_ms and cfg.after_match_ms > interval then
             interval = cfg.after_match_ms
         end

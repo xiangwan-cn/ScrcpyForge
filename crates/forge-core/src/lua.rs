@@ -12,7 +12,15 @@ use mlua::{Error as LuaError, HookTriggers, Lua, LuaOptions, StdLib, Table, VmSt
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::{adb::Adb, session::ScrcpySession, video::VideoFrame, ForgeEvent, InputAction};
+use crate::{
+    adb::Adb,
+    session::{
+        input::{scoped_script_input, ScriptInputScope},
+        ScrcpySession,
+    },
+    video::VideoFrame,
+    ForgeEvent, InputAction,
+};
 
 const MAX_TAP_RADIUS: u32 = 4096;
 const MAX_LOG_BYTES: usize = 64 * 1024;
@@ -60,7 +68,7 @@ pub fn validate_source(source: &str) -> Result<()> {
 }
 impl LuaRun {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Release);
         self.cancel_wakeup.notify_one();
     }
     pub fn is_running(&self) -> bool {
@@ -122,23 +130,10 @@ pub fn run(
     }
 }
 
-/// Start a latency-first frame-driven Lua script using the session's current
-/// script generation. This keeps the original public entry point available to
-/// embedders that attach the returned frame sender themselves.
-pub fn run_frames(
-    source: String,
-    script_dir: Option<PathBuf>,
-    session: Arc<ScrcpySession>,
-    events: tokio::sync::broadcast::Sender<ForgeEvent>,
-) -> (LuaRun, tokio::sync::watch::Sender<Option<Arc<VideoFrame>>>) {
-    let generation = session.frames.begin_script();
-    run_frames_for_generation(source, script_dir, session, generation, events)
-}
-
 /// Start a latency-first frame-driven Lua script for an already allocated
 /// generation. While Lua processes a frame, newer frames replace the pending
 /// slot so the next callback is always current.
-pub fn run_frames_for_generation(
+pub fn run_frames(
     source: String,
     script_dir: Option<PathBuf>,
     session: Arc<ScrcpySession>,
@@ -279,12 +274,18 @@ pub fn run_frames_for_generation(
             }
             forge.set("device_name", session.device_name.clone())?;
             add_wait(&lua, &forge, token.clone())?;
+            let callback_epoch = Arc::new(AtomicU64::new(0));
             add_session_calls(
                 &lua,
                 &forge,
                 session.clone(),
-                token.clone(),
-                runtime.clone(),
+                LuaInputContext {
+                    runtime: runtime.clone(),
+                    cancelled: token.clone(),
+                    cancel_wakeup: cancel_wakeup_out.clone(),
+                    generation,
+                    callback_epoch: callback_epoch.clone(),
+                },
             )?;
             lua.globals().set("forge", forge)?;
             lua.load(include_str!("lua_vision.lua"))
@@ -298,56 +299,60 @@ pub fn run_frames_for_generation(
             let current = Arc::new(std::sync::RwLock::new(None));
             let table = create_frame_table(&lua, current.clone(), frame_root)?;
             let mut first = true;
-            let mut last_frame: Option<Arc<VideoFrame>> = None;
+            let mut last_frame_seq = None;
             loop {
+                if token.load(Ordering::Acquire) {
+                    break;
+                }
                 // A static screen normally produces no packet. Wait for a new
                 // frame or cancellation without invoking Lua. A script
                 // may opt into explicit static-screen rescans through the
                 // declarative vision configuration.
                 // With no static-screen rescan, cancellation is delivered by
                 // Notify instead of a periodic timer; it must not call Lua on
-                // the same frame. `Err(())` means cancellation or sender
-                // shutdown.
-                let wake: std::result::Result<Option<bool>, ()> = if first {
+                // the same frame. Classify a rescan by the actual claimed
+                // frame identity, not which branch of select! won.
+                let ready = if first {
                     first = false;
-                    Ok(Some(true))
+                    true
                 } else {
                     let interval_ms = rescan_interval_ms.load(Ordering::Acquire);
                     runtime.block_on(async {
                         if interval_ms == 0 {
                             tokio::select! {
-                                changed = rx.changed() => changed.map(|_| Some(true)).map_err(|_| ()),
-                                _ = cancel_wakeup_out.notified() => Err(()),
+                                changed = rx.changed() => changed.is_ok(),
+                                _ = cancel_wakeup_out.notified() => false,
                             }
                         } else {
                             tokio::select! {
-                                changed = rx.changed() => changed.map(|_| Some(true)).map_err(|_| ()),
-                                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => Ok(Some(false)),
-                                _ = cancel_wakeup_out.notified() => Err(()),
+                                changed = rx.changed() => changed.is_ok(),
+                                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => true,
+                                _ = cancel_wakeup_out.notified() => false,
                             }
                         }
                     })
                 };
-                let fresh_frame = match wake {
-                    Ok(Some(value)) => value,
-                    Ok(None) => continue,
-                    Err(()) => break,
-                };
+                if !ready {
+                    break;
+                }
                 ensure_running(&token)?;
-                let Some(frame) = rx
-                    .borrow_and_update()
-                    .clone()
-                    .or_else(|| last_frame.clone())
-                else {
+                let Some(frame) = session.frames.take_script_frame(generation, &mut rx) else {
+                    // A None publication invalidates the old reference
+                    // chain. Never fall back to the last actionable image.
+                    last_frame_seq = None;
+                    *current.write().unwrap() = None;
+                    callback_epoch.store(0, Ordering::Release);
                     continue;
                 };
-                let rescan = !fresh_frame;
-                last_frame = Some(frame.clone());
+                let rescan = last_frame_seq == Some(frame.frame_seq);
+                last_frame_seq = Some(frame.frame_seq);
+                callback_epoch.store(frame.video_epoch, Ordering::Release);
                 *current.write().unwrap() = Some(frame.clone());
                 table.set("width", frame.width)?;
                 table.set("height", frame.height)?;
                 table.set("pts_us", frame.presentation_time_us)?;
                 table.set("frame_seq", frame.frame_seq)?;
+                table.set("video_epoch", frame.video_epoch)?;
                 table.set("rescan", rescan)?;
                 table.set("rescan_reason", if rescan { "timer" } else { "frame" })?;
                 table.set("scene_signature", frame.luma_signature()?)?;
@@ -856,7 +861,7 @@ fn install_limits(
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         move |_, _| {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
                 return Err(LuaError::RuntimeError("script cancelled".into()));
             }
             if deadline
@@ -875,7 +880,7 @@ fn install_limits(
 }
 
 fn ensure_running(cancelled: &AtomicBool) -> mlua::Result<()> {
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.load(Ordering::Acquire) {
         Err(LuaError::RuntimeError("script cancelled".into()))
     } else {
         Ok(())
@@ -965,27 +970,48 @@ fn add_adb_calls(
     Ok(())
 }
 
+#[derive(Clone)]
+struct LuaInputContext {
+    runtime: Handle,
+    cancelled: Arc<AtomicBool>,
+    cancel_wakeup: Arc<tokio::sync::Notify>,
+    generation: u64,
+    callback_epoch: Arc<AtomicU64>,
+}
+impl LuaInputContext {
+    fn run<T>(&self, future: impl std::future::Future<Output = Result<T>>) -> mlua::Result<T> {
+        ensure_running(&self.cancelled)?;
+        let epoch = self.callback_epoch.load(Ordering::Acquire);
+        let scope = ScriptInputScope {
+            generation: self.generation,
+            video_epoch: (epoch != 0).then_some(epoch),
+            cancelled: self.cancelled.clone(),
+        };
+        self.runtime
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel_wakeup.notified() => Err(anyhow::anyhow!("script input cancelled")),
+                    result = scoped_script_input(scope, future) => result,
+                }
+            })
+            .map_err(LuaError::external)
+    }
+}
+
 fn add_session_calls(
     lua: &Lua,
     forge: &Table,
     session: Arc<ScrcpySession>,
-    cancelled: Arc<AtomicBool>,
-    runtime: Handle,
+    input: LuaInputContext,
 ) -> mlua::Result<()> {
-    let check = {
-        let cancelled = cancelled.clone();
-        move || ensure_running(&cancelled)
-    };
     forge.set(
         "tap",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
+            let input = input.clone();
             move |_, (x, y, radius): (i32, i32, Option<u32>)| {
-                check()?;
-                r.block_on(s.tap_random(x, y, radius.unwrap_or(0)))
-                    .map_err(LuaError::external)
+                input.run(s.tap_random(x, y, radius.unwrap_or(0)))
             }
         })?,
     )?;
@@ -993,12 +1019,9 @@ fn add_session_calls(
         "swipe",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
+            let input = input.clone();
             move |_, (x1, y1, x2, y2, d): (i32, i32, i32, i32, Option<u64>)| {
-                check()?;
-                r.block_on(s.swipe(x1, y1, x2, y2, d.unwrap_or(300)))
-                    .map_err(LuaError::external)
+                input.run(s.swipe(x1, y1, x2, y2, d.unwrap_or(300)))
             }
         })?,
     )?;
@@ -1006,23 +1029,16 @@ fn add_session_calls(
         "long_press",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
-            move |_, (x, y, d): (i32, i32, u64)| {
-                check()?;
-                r.block_on(s.long_press(x, y, d))
-                    .map_err(LuaError::external)
-            }
+            let input = input.clone();
+            move |_, (x, y, d): (i32, i32, u64)| input.run(s.long_press(x, y, d))
         })?,
     )?;
     forge.set(
         "multi_tap",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
+            let input = input.clone();
             move |_, points: Table| {
-                check()?;
                 let mut parsed = Vec::with_capacity(10);
                 for pair in points.sequence_values::<Table>() {
                     if parsed.len() >= 10 {
@@ -1033,7 +1049,7 @@ fn add_session_calls(
                     let pair = pair?;
                     parsed.push((pair.get(1)?, pair.get(2)?))
                 }
-                r.block_on(s.multi_tap(&parsed)).map_err(LuaError::external)
+                input.run(s.multi_tap(&parsed))
             }
         })?,
     )?;
@@ -1041,12 +1057,9 @@ fn add_session_calls(
         "press_key",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
+            let input = input.clone();
             move |_, (code, long): (u32, Option<bool>)| {
-                check()?;
-                r.block_on(s.key(code, long.unwrap_or(false)))
-                    .map_err(LuaError::external)
+                input.run(s.key(code, long.unwrap_or(false)))
             }
         })?,
     )?;
@@ -1054,59 +1067,39 @@ fn add_session_calls(
         "press_back",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
-            move |_, ()| {
-                check()?;
-                r.block_on(s.back()).map_err(LuaError::external)
-            }
+            let input = input.clone();
+            move |_, ()| input.run(s.back())
         })?,
     )?;
     forge.set(
         "input_text",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
-            let check = check.clone();
-            move |_, value: String| {
-                check()?;
-                r.block_on(s.text(&value)).map_err(LuaError::external)
-            }
+            let input = input.clone();
+            move |_, value: String| input.run(s.text(&value))
         })?,
     )?;
     forge.set(
         "screen_size",
         lua.create_function({
             let s = session.clone();
-            let r = runtime.clone();
+            let r = input.runtime.clone();
             move |_, ()| Ok(r.block_on(async { *s.size.read().await }))
         })?,
     )?;
     forge.set(
-        "performance_profile",
+        "capture_settings",
         lua.create_function({
-            let s = session.clone();
-            move |_, ()| {
-                Ok(match s.frames.profile_now() {
-                    crate::session::PerformanceProfile::Auto => "auto",
-                    crate::session::PerformanceProfile::Eco => "eco",
-                    crate::session::PerformanceProfile::Balanced => "balanced",
-                    crate::session::PerformanceProfile::Realtime => "realtime",
-                })
-            }
-        })?,
-    )?;
-    forge.set(
-        "recommended_interval_ms",
-        lua.create_function({
-            let s = session.clone();
-            move |_, ()| {
-                Ok(match s.frames.profile_now() {
-                    crate::session::PerformanceProfile::Realtime => 0,
-                    crate::session::PerformanceProfile::Balanced => 30,
-                    crate::session::PerformanceProfile::Eco => 150,
-                    crate::session::PerformanceProfile::Auto => 50,
-                })
+            let capture = session.capture;
+            move |lua, ()| {
+                let settings = lua.create_table()?;
+                settings.set("profile", capture.profile.as_str())?;
+                settings.set("short_edge", capture.short_edge)?;
+                settings.set("max_size", capture.max_size)?;
+                settings.set("script_size_override", capture.script_size_override)?;
+                settings.set("max_fps", capture.max_fps)?;
+                settings.set("bit_rate", capture.bit_rate)?;
+                Ok(settings)
             }
         })?,
     )?;
@@ -1132,6 +1125,163 @@ fn random_point(x: i32, y: i32, radius: u32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_vision_runtime() -> mlua::Result<Lua> {
+        let lua = new_lua()?;
+        lua.load(
+            r#"
+            now, taps, scans, loads, writes, stored = 0, {}, {}, 0, 0, nil
+            forge = {
+                monotonic_ms = function() return now end,
+                tap = function(x, y, _) taps[#taps+1] = {time=now,x=x,y=y} end,
+                _vision_state_load = function() loads=loads+1; return stored end,
+                _vision_state_save = function(value) writes=writes+1; stored=value end,
+                log = function() end,
+            }
+            function sample(time, hit, x, epoch, template_width)
+                now = time
+                return {
+                    width=400,height=300,frame_seq=time+1,video_epoch=epoch or 1,
+                    find_candidates=function(_, _, _, roi)
+                        scans[#scans+1]=roi and table.concat(roi,",") or "full"
+                        if not hit then return {} end
+                        return {{index=1,x=x or 100,y=80,w=template_width or 20,
+                            h=10,confidence=0.99}}
+                    end,
+                }
+            end
+            "#,
+        )
+        .exec()?;
+        lua.load(include_str!("lua_vision.lua")).exec()?;
+        Ok(lua)
+    }
+
+    #[test]
+    fn global_cooldown_is_inherited_but_explicit_zero_overrides_it() -> mlua::Result<()> {
+        let lua = mock_vision_runtime()?;
+        lua.load(
+            r#"
+            local inherited=forge.vision{cooldown_ms=1000,tracking=false,action="tap",
+                targets={{template="one.png",rearm="timer"}}}
+            inherited:process(sample(0,true))
+            inherited:process(sample(100,true))
+            inherited:process(sample(999,true))
+            assert(#taps==1 and #scans==1)
+            inherited:process(sample(1000,true))
+            assert(#taps==2 and taps[2].time==1000)
+            local explicit=forge.vision{cooldown_ms=1000,tracking=false,action="tap",
+                targets={{template="two.png",cooldown_ms=0,rearm="timer"}}}
+            explicit:process(sample(2000,true))
+            explicit:process(sample(2100,true))
+            assert(#taps==4)
+            forge.tap=function(x,y,_)
+                now=now+500
+                taps[#taps+1]={time=now,x=x,y=y}
+            end
+            local slow=forge.vision{cooldown_ms=1000,tracking=false,action="tap",
+                targets={{template="slow.png",rearm="timer"}}}
+            slow:process(sample(3000,true))
+            assert(taps[5].time==3500)
+            slow:process(sample(4100,true))
+            assert(#taps==5)
+            slow:process(sample(4500,true))
+            assert(#taps==6)
+            "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn disabled_tracking_does_not_load_learn_or_persist_regions() -> mlua::Result<()> {
+        let lua = mock_vision_runtime()?;
+        lua.load(
+            r#"
+            for _,tracking in ipairs({false,{enabled=false}}) do
+                local e=forge.vision{tracking=tracking,action="none",
+                    targets={{template="one.png"}}}
+                for i=1,4 do e:process(sample(i*100,true)) end
+                assert(e:stats().roi_locks==0)
+                assert(e:stats().targets[1].persistent_roi==nil)
+            end
+            assert(loads==0 and writes==0 and #scans==8)
+            for _,roi in ipairs(scans) do assert(roi=="full") end
+            "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn delayed_actions_cancel_on_miss_and_use_the_due_frames_center() -> mlua::Result<()> {
+        let lua = mock_vision_runtime()?;
+        lua.load(
+            r#"
+            local target={template="one.png",rearm="timer"}
+            local e=forge.vision{action_delay_ms=500,tracking=false,action="tap",
+                targets={target}}
+            e:process(sample(0,true,100))
+            e:process(sample(100,false))
+            e:process(sample(500,false))
+            assert(#taps==0)
+            e:process(sample(600,true,100))
+            e:process(sample(1100,true,200))
+            assert(#taps==1 and taps[1].x==200 and taps[1].time==1100)
+            e:process(sample(1200,true,100))
+            target.enabled=false
+            e:process(sample(1700,true,100))
+            assert(#taps==1)
+            target.enabled=true
+            e:process(sample(1800,true,100,1))
+            e:process(sample(2300,true,200,2))
+            assert(#taps==1)
+            e:process(sample(2800,true,200,2))
+            assert(#taps==2 and taps[2].x==200)
+            "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn invalid_explicit_roi_never_falls_back_to_full_screen() -> mlua::Result<()> {
+        let lua = mock_vision_runtime()?;
+        lua.load(
+            r#"
+            local e=forge.vision{roi={500,500,600,600},tracking=false,action="tap",
+                targets={{template="one.png",rearm="timer"}}}
+            e:process(sample(0,true))
+            assert(#taps==0 and #scans==0)
+            assert(e:stats().targets[1].last_decision=="invalid_roi")
+            local clipped=forge.vision{roi={-10,10,50,40},tracking=false,action="none",
+                targets={{template="two.png"}}}
+            clipped:process(sample(100,true))
+            assert(#scans==1 and scans[1]=="0,10,50,40")
+            "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn all_engines_share_persisted_state_without_overwriting_siblings() -> mlua::Result<()> {
+        let lua = mock_vision_runtime()?;
+        lua.load(
+            r#"
+            local a=forge.vision{action="none",targets={{name="a",template="a.png"}}}
+            local b=forge.vision{action="none",targets={{name="b",template="b.png"}}}
+            for i=1,3 do
+                a:process(sample(i*100,true,100))
+                b:process(sample(i*100,true,200))
+            end
+            assert(loads==1 and writes==2)
+            assert(stored:find("a.png",1,true) and stored:find("b.png",1,true))
+            local c=forge.vision{action="none",tracking={persistence=false,stable_hits=1},
+                targets={{name="c",template="c.png"}}}
+            c:process(sample(400,true,100,1,20))
+            c:process(sample(500,true,100,1,40))
+            assert(writes==2 and not stored:find("c.png",1,true))
+            "#,
+        )
+        .exec()
+    }
 
     #[test]
     fn declarative_vision_batches_targets_and_dispatches_action() -> mlua::Result<()> {
@@ -1201,10 +1351,7 @@ mod tests {
             "monotonic_ms",
             lua.create_function(move |_, ()| Ok(clock_out.load(Ordering::Relaxed) as f64))?,
         )?;
-        forge.set(
-            "recommended_interval_ms",
-            lua.create_function(|_, ()| Ok(16_u64))?,
-        )?;
+
         let saved_state = Arc::new(Mutex::new(None::<String>));
         let saved_state_out = saved_state.clone();
         forge.set(
@@ -1450,8 +1597,8 @@ mod tests {
             std::env::temp_dir().join(format!("scrcpyforge-vision-state-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root_path).map_err(LuaError::external)?;
         let root = Some(root_path.clone());
-        let first_device = "192.168.1.180:38707";
-        let second_device = "192.168.1.181:38707";
+        let first_device = "192.0.2.10:5555";
+        let second_device = "192.0.2.11:5555";
         let first_content = "version=1\nfirst\n";
         let second_content = "version=1\nsecond\n";
 

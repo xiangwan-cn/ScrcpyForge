@@ -2,6 +2,11 @@
 /third_party/
 /docs/
 .env
+.env.*
+!.env.example
+# Local LAN configuration may contain a private bearer token.
+/network.json
+/network.local.json
 *.log
 *.swp
 .scrcpyforge-vision-roi.state

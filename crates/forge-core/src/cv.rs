@@ -5,9 +5,10 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use image::{ImageReader, Limits, RgbImage};
+use image::{ImageDecoder, ImageReader, Limits, RgbImage};
 
 use crate::video::VideoFrame;
+mod gpu;
 
 // Gray and RGB pyramids use separate locks and pools. Keeping each pool at
 // 64 MiB bounds their combined resident template memory at 128 MiB while
@@ -51,6 +52,7 @@ struct NativeMatch {
 
 extern "C" {
     fn forge_cv_set_threads(threads: i32);
+    fn forge_cv_backend_stats(values: *mut u64);
     fn forge_match_template_rgb(
         rgb: *const u8,
         width: i32,
@@ -70,6 +72,69 @@ extern "C" {
         output: *mut NativeMatch,
         capacity: i32,
     ) -> i32;
+}
+
+/// Diagnostic counters count only score maps actually used for matching, not
+/// warmup work. Small ROI matches always use CPU and need no GPU probe.
+#[derive(Debug, serde::Serialize)]
+pub struct VisionAcceleration {
+    pub mode: &'static str,
+    pub gpu: &'static str,
+    pub gpu_workspace_active: bool,
+    pub cpu_coarse_maps: u64,
+    pub gpu_coarse_maps: u64,
+    pub probes: u64,
+    pub fallbacks: u64,
+    pub gpu_classes: u64,
+    pub cpu_classes: u64,
+}
+
+pub fn vision_acceleration() -> VisionAcceleration {
+    let mut values = [0u64; 7];
+    unsafe { forge_cv_backend_stats(values.as_mut_ptr()) };
+    VisionAcceleration {
+        mode: gpu::mode_name(),
+        gpu: match values[6] {
+            0 => "unprobed",
+            1 => "unavailable",
+            _ => "available",
+        },
+        gpu_workspace_active: gpu::workspace_active(),
+        cpu_coarse_maps: values[0],
+        gpu_coarse_maps: values[1],
+        probes: values[2],
+        fallbacks: values[3],
+        gpu_classes: values[4],
+        cpu_classes: values[5],
+    }
+}
+
+/// Release an unused compute device on the daemon's blocking maintenance
+/// worker. The qualified shapes survive and can reopen it on demand.
+pub fn release_idle_gpu() {
+    gpu::release_idle_workspace();
+}
+
+pub fn gpu_workspace_active() -> bool {
+    gpu::workspace_active()
+}
+
+// Apply the same CPU thread budget before preview color conversion or script
+// matching. Calling setNumThreads while another OpenCV operation is running
+// is not a valid way to change the budget.
+pub(crate) fn configure_threads() {
+    static CONFIGURED: OnceLock<()> = OnceLock::new();
+    CONFIGURED.get_or_init(|| {
+        let default = std::thread::available_parallelism()
+            .map(|v| v.get().min(4))
+            .unwrap_or(2);
+        let threads = std::env::var("SCRCPYFORGE_CV_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(1, 32);
+        unsafe { forge_cv_set_threads(threads as i32) }
+    });
 }
 
 #[derive(Default)]
@@ -206,7 +271,60 @@ fn template_stamp(path: &Path) -> Result<(PathBuf, (u64, u128))> {
     Ok((key, stamp))
 }
 
-fn load_template_image(path: &Path) -> Result<image::DynamicImage> {
+fn template_bytes(width: u32, height: u32, channels: usize) -> Result<usize> {
+    if width == 0
+        || height == 0
+        || width > MAX_TEMPLATE_DIMENSION
+        || height > MAX_TEMPLATE_DIMENSION
+    {
+        bail!("template dimensions are invalid");
+    }
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .context("template dimensions overflow")?;
+    if bytes > MAX_TEMPLATE_BYTES {
+        bail!("template is too large");
+    }
+    Ok(bytes)
+}
+
+fn pyramid_dimensions(width: u32, height: u32, multiscale: bool) -> Result<Vec<(u32, u32)>> {
+    template_bytes(width, height, 3)?;
+    let scales = if multiscale {
+        AUTO_SCALES
+    } else {
+        &AUTO_SCALES[..1]
+    };
+    let mut total = 0usize;
+    scales
+        .iter()
+        .map(|&(num, den)| {
+            let scaled_width = width
+                .checked_mul(num)
+                .and_then(|value| value.checked_div(den))
+                .context("scaled template width overflow")?
+                .max(1);
+            let scaled_height = height
+                .checked_mul(num)
+                .and_then(|value| value.checked_div(den))
+                .context("scaled template height overflow")?
+                .max(1);
+            total = total
+                .checked_add(template_bytes(scaled_width, scaled_height, 3)?)
+                .context("template pyramid size overflow")?;
+            if total > MAX_CACHE_BYTES {
+                bail!("template pyramid exceeds the cache memory limit");
+            }
+            Ok((scaled_width, scaled_height))
+        })
+        .collect()
+}
+
+fn load_template_image<T>(
+    path: &Path,
+    validate_dimensions: impl FnOnce(u32, u32) -> Result<T>,
+) -> Result<(image::DynamicImage, T)> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("unable to stat template {}", path.display()))?;
     if metadata.len() > MAX_TEMPLATE_BYTES as u64 {
@@ -219,9 +337,19 @@ fn load_template_image(path: &Path) -> Result<image::DynamicImage> {
     limits.max_image_height = Some(MAX_TEMPLATE_DIMENSION);
     limits.max_alloc = Some((MAX_TEMPLATE_BYTES as u64).saturating_mul(4));
     reader.limits(limits);
-    reader
-        .decode()
-        .with_context(|| format!("unable to decode template {}", path.display()))
+    let decoder = reader
+        .into_decoder()
+        .with_context(|| format!("unable to read template header {}", path.display()))?;
+    let (width, height) = decoder.dimensions();
+    // Validate the final representation (including every scaled image)
+    // before allocating decoded pixels or resize buffers.
+    let validated = validate_dimensions(width, height)?;
+    if decoder.total_bytes() > (MAX_TEMPLATE_BYTES as u64).saturating_mul(4) {
+        bail!("decoded template exceeds the memory limit");
+    }
+    let image = image::DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("unable to decode template {}", path.display()))?;
+    Ok((image, validated))
 }
 
 fn load_gray_template(path: &Path) -> Result<Arc<image::GrayImage>> {
@@ -236,7 +364,8 @@ fn load_gray_template(path: &Path) -> Result<Arc<image::GrayImage>> {
     }
     // Decode outside the global cache lock. Different devices/scripts should
     // never block each other on file I/O or image conversion.
-    let image = Arc::new(load_template_image(&key)?.into_luma8());
+    let (image, _) = load_template_image(&key, |w, h| template_bytes(w, h, 1))?;
+    let image = Arc::new(image.into_luma8());
     let mut cache = GRAY_CACHE.get_or_init(Default::default).lock().unwrap();
     if let Some(value) = cache.lookup(&key, stamp) {
         return Ok(value);
@@ -258,38 +387,19 @@ fn load_rgb_pyramid(path: &Path, multiscale: bool) -> Result<Arc<Vec<RgbImage>>>
     }
     // Decode and resize outside the global cache lock for multi-device
     // parallelism. A second lookup below coalesces a concurrent duplicate.
-    let original = load_template_image(&path)?.into_rgb8();
-    let scales = if multiscale {
-        AUTO_SCALES
-    } else {
-        &AUTO_SCALES[..1]
-    };
-    let pyramid = Arc::new(
-        scales
-            .iter()
-            .map(|&(num, den)| {
-                if num == den {
-                    return Ok(original.clone());
-                }
-                let width = original
-                    .width()
-                    .checked_mul(num)
-                    .and_then(|value| value.checked_div(den))
-                    .context("scaled template width overflow")?;
-                let height = original
-                    .height()
-                    .checked_mul(num)
-                    .and_then(|value| value.checked_div(den))
-                    .context("scaled template height overflow")?;
-                Ok(image::imageops::resize(
-                    &original,
-                    width.max(1),
-                    height.max(1),
-                    image::imageops::FilterType::Triangle,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?,
-    );
+    let (original, dimensions) =
+        load_template_image(&path, |w, h| pyramid_dimensions(w, h, multiscale))?;
+    let mut pyramid = vec![original.into_rgb8()];
+    for (width, height) in dimensions.into_iter().skip(1) {
+        let scaled = image::imageops::resize(
+            &pyramid[0],
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        pyramid.push(scaled);
+    }
+    let pyramid = Arc::new(pyramid);
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
     if let Some(value) = cache.lookup(&key, stamp) {
         return Ok(value);
@@ -500,7 +610,26 @@ fn run_native(
     coarse_candidates: i32,
 ) -> Result<Vec<Match>> {
     if let Some(requested_roi) = roi {
+        if let Some(rgb) = frame.cached_rgb() {
+            return run_native_data(
+                rgb,
+                frame.width,
+                frame.height,
+                frame.width.checked_mul(3).context("RGB stride overflow")?,
+                native_templates,
+                threshold,
+                Some(requested_roi),
+                best_only,
+                priority_first,
+                coarse_candidates,
+                3,
+            );
+        }
         let (rgb, (x1, y1, x2, y2)) = frame.rgb_roi(requested_roi)?;
+        // Chroma alignment may expand the conversion by a pixel. Keep the
+        // exact requested rectangle as the native search area.
+        let (rx1, ry1, rx2, ry2) = requested_roi;
+        let exact_roi = (rx1 - x1, ry1 - y1, rx2 - x1, ry2 - y1);
         let mut found = run_native_data(
             &rgb,
             x2 - x1,
@@ -510,7 +639,7 @@ fn run_native(
                 .context("RGB ROI stride overflow")?,
             native_templates,
             threshold,
-            None,
+            Some(exact_roi),
             best_only,
             priority_first,
             coarse_candidates,
@@ -577,18 +706,7 @@ fn run_native_data(
     if native_templates.len() > i32::MAX as usize {
         bail!("too many templates");
     }
-    static CONFIGURED: OnceLock<()> = OnceLock::new();
-    CONFIGURED.get_or_init(|| {
-        let default = std::thread::available_parallelism()
-            .map(|v| v.get().min(4))
-            .unwrap_or(2);
-        let threads = std::env::var("SCRCPYFORGE_CV_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(default)
-            .clamp(1, 32);
-        unsafe { forge_cv_set_threads(threads as i32) }
-    });
+    configure_threads();
     let (x1, y1, x2, y2) = roi.unwrap_or((0, 0, width, height));
     if x1 >= x2 || y1 >= y2 || x2 > width || y2 > height {
         bail!("invalid ROI");
@@ -721,6 +839,44 @@ pub fn crop(frame: &VideoFrame, path: &Path, roi: (u32, u32, u32, u32)) -> Resul
 mod tests {
     use super::*;
     #[test]
+    fn multiscale_memory_is_validated_before_decoding_or_resizing() {
+        assert_eq!(
+            pyramid_dimensions(42, 30, true).unwrap(),
+            vec![(42, 30), (63, 45), (84, 60), (105, 75)]
+        );
+        assert!(pyramid_dimensions(0, 30, true).is_err());
+        assert!(pyramid_dimensions(2048, 2048, false).is_ok());
+        assert!(pyramid_dimensions(2048, 2048, true).is_err());
+        assert!(pyramid_dimensions(8192, 8192, false).is_err());
+    }
+
+    #[test]
+    fn color_roi_does_not_search_chroma_alignment_padding() {
+        let path =
+            std::env::temp_dir().join(format!("forge-exact-roi-{}.png", uuid::Uuid::new_v4()));
+        let width = 64u32;
+        let height = 48u32;
+        let mut yuv = vec![128u8; (width * height * 3 / 2) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                yuv[(y * width + x) as usize] = 16 + ((x * 31 + y * 71 + x * y) % 220) as u8;
+            }
+        }
+        let frame = VideoFrame::new_i420(width, height, yuv, 0);
+        let roi = (10, 10, 26, 22);
+        crop(&frame, &path, roi).unwrap();
+        let result = (|| -> Result<()> {
+            assert!(find(&frame, &path, 0.98, Some(roi))?.is_some());
+            // Convert the aligned 16-pixel ROI, but search only the actual
+            // 15-pixel region: this template cannot possibly fit into it.
+            assert!(find(&frame, &path, 0.98, Some((11, 10, 26, 22)))?.is_none());
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result.unwrap();
+    }
+
+    #[test]
     fn overwritten_template_invalidates_cache() {
         let path = std::env::temp_dir().join(format!("forge-cache-{}.png", std::process::id()));
         let first = image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]));
@@ -738,3 +894,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[cfg(test)]
+mod benchmark;

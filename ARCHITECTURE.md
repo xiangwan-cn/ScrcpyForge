@@ -24,20 +24,32 @@ latest-only and injects the newest already-decoded frame when a run attaches;
 the worker can recheck that frame at a configured low rate when scrcpy has no
 new packet; the default path waits for a new frame or cancellation without a
 timer.
+
+The session module follows those ownership boundaries:
+
+- `session.rs`: per-device coordination and shutdown.
+- `session/options.rs`: capture/preview configuration and server version.
+- `session/transport.rs`: ADB forwards, server handshake, startup rollback.
+- `session/video_flow.rs`: ordered packets, stream resets and decoder ownership.
+- `session/frames.rs` and `frames/metrics.rs`: demand, frame generations,
+  latest-only slots and rolling counters.
+- `session/input.rs`: control message serialization, deadlines and run validity.
+
 Session shutdown is explicit and idempotent; it terminates the server, input
 writer, frame delivery and ADB forwards even while clients still hold session
 references.
 
 Frame demand has three states: `active` while a script or preview lease exists,
 `idle_grace` for a short warm period, and `suspended` after demand disappears.
-Suspended sessions keep the logical entry and cached codec state while dropping
-media before FFmpeg; a later demand can inject the cached keyframe even when a
-static device has not emitted a new packet. After the deep-idle limit they
-terminate the scrcpy child and forwards, and the manager removes the dead
-session. The daemon's connected-device scan starts a fresh session
-automatically when the device remains available. New sessions use the
-five-second preview mode; an explicit preview or script lease still wakes
-decoding immediately.
+Suspended sessions keep the logical entry and scrcpy transport while dropping
+media before FFmpeg, invalidating the old frame slots and releasing the decoder.
+New demand uses scrcpy's video-reset control message and waits for a new session
+header and keyframe, including on a static screen. Returning during the warm
+grace period preserves the existing reference chain. No old keyframe is replayed
+with missing delta frames. The connected-device scan recreates a dead session;
+automatic deep-idle termination of the phone-side encoder is not implemented.
+New sessions use the five-second preview mode; an explicit preview or script
+lease wakes decoding.
 
 ## Cross-platform boundary
 
@@ -46,6 +58,22 @@ paths come from configuration. The current portable decoder uses FFmpeg. Frames
 remain in compact I420 after decoding; RGB and JPEG are generated lazily and
 cached only when vision or a preview client requests them. This avoids a full
 color conversion on every frame when preview is disabled.
+
+Capture profiles are fixed (`eco`, `balanced`, `realtime`). The default is
+eco, 720-pixel short edge, 15 FPS, 2 Mbps. Balanced uses short-edge 960p/30 FPS and realtime uses native display/60 FPS. The daemon resolves the long-edge argument from each device’s logical display size, checks encoder geometry, and disables encoder-error downsizing. Manual per-device capture choices are persisted and only switch while scripts are stopped. Scripts follow the capture stream; preview scheduling and vision backend selection
+can adapt without changing capture geometry. An optional Lua header declares
+script-owned geometry before execution; it does not change preset FPS/bitrate
+or the saved per-device choice. Device-scoped operation locks serialize script
+and capture transitions, while unrelated devices proceed concurrently. An
+idle script-owned session restores the preset, guarded by its session ID.
+
+`cv_backend.cpp` selects the coarse correlation backend; `cv/gpu/` owns the
+optional wgpu compute context and shader. Large score maps can run on GPU
+after a same-shape numerical and timing check. A single bounded workspace is
+shared across devices; busy, unavailable, or slow GPU workloads use OpenCV.
+The GPU receives the reduced search image, not a second full-resolution RGB
+copy. Candidate refinement, ROI searches and thresholds remain on CPU. This is
+not direct zero-copy import of FFmpeg hardware decode surfaces.
 
 ## Lua
 
@@ -81,7 +109,10 @@ search. Devices using the same script keep separate state files.
 
 Frame-driven scripts define `on_frame(frame)`. Delivery is a single replaceable
 slot: while a callback runs, older pending frames are discarded and the next
-callback always receives the newest frame. This bounds latency and memory.
+callback always receives the newest frame. This bounds latency and memory. The
+consumer claims the slot under the same lock as publication, so replacing an
+unconsumed frame is counted independently of timer rescans or an in-flight
+callback.
 Preview has its own performance profile and lossy WebSocket channel, independent
 from script delivery. A `VideoFrame` caches its JPEG with a single initialization
 path so multiple preview clients share the encoded bytes. `five_seconds` emits
@@ -91,10 +122,11 @@ backend keeps realtime sockets and five-second JPEG requests only for those
 cards while the window is visible.
 The daemon reports rolling five-second FPS, recent P50/P95 callback latency,
 latest-frame sequence/rescans, input completion timing, publish timing, video
-errors and dropped-frame counts through the aggregate `/api/v1/metrics` route
+errors and dropped-frame counts through the aggregate `/api/v2/metrics` route
 and the per-session metrics route. Stable session state stays in `/state`, so
 rolling counters do not invalidate its ETag.
 Lua has a 64 MiB memory limit, instruction-level cooperative cancellation and a
 five-second cooperative callback deadline. Native OpenCV and blocking host
-calls are not preemptible until they return; script profiles control actual
-frame delivery and `auto` adapts its interval to recent callback cost.
+calls are not preemptible until they return. Every captured frame replaces the
+latest-only script slot; slow callbacks skip pending frames instead of creating
+a queue or changing capture geometry.

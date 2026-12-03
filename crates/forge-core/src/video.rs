@@ -38,6 +38,9 @@ pub struct VideoFrame {
     /// rescan can reuse the same frame without pretending a new video frame
     /// arrived.
     pub frame_seq: u64,
+    /// Session-local generation of the decoder reference chain. The frame
+    /// cannot authorize input after this generation is invalidated.
+    pub(crate) video_epoch: u64,
     yuv: Vec<u8>,
     decoded_at: Instant,
     rgb: OnceLock<std::result::Result<Vec<u8>, String>>,
@@ -56,6 +59,7 @@ impl VideoFrame {
             yuv,
             presentation_time_us,
             frame_seq: 0,
+            video_epoch: 0,
             decoded_at: Instant::now(),
             rgb: OnceLock::new(),
             jpeg: OnceLock::new(),
@@ -66,6 +70,10 @@ impl VideoFrame {
     }
     pub fn with_sequence(mut self, frame_seq: u64) -> Self {
         self.frame_seq = frame_seq;
+        self
+    }
+    pub(crate) fn with_epoch(mut self, epoch: u64) -> Self {
+        self.video_epoch = epoch;
         self
     }
     fn validate_i420(&self) -> Result<usize> {
@@ -187,6 +195,7 @@ impl VideoFrame {
                     .and_then(|size| size.checked_mul(3))
                     .context("RGB frame dimensions overflow")?;
                 let mut value = vec![0u8; rgb_len];
+                crate::cv::configure_threads();
                 let code = unsafe {
                     forge_i420_to_rgb(
                         self.yuv.as_ptr(),
@@ -206,6 +215,12 @@ impl VideoFrame {
             Ok(rgb) => Ok(rgb),
             Err(error) => bail!("I420 to RGB conversion failed: {error}"),
         }
+    }
+
+    /// Reuse RGB only when another consumer has already materialized it.
+    /// A small ROI must not cause a whole-frame conversion by itself.
+    pub(crate) fn cached_rgb(&self) -> Option<&[u8]> {
+        self.rgb.get()?.as_ref().ok().map(Vec::as_slice)
     }
     /// Convert only an even-aligned ROI. I420 chroma is sampled for each 2x2
     /// luma block, so the requested rectangle is expanded by at most one pixel
@@ -230,6 +245,7 @@ impl VideoFrame {
             .and_then(|size| size.checked_mul(3))
             .context("RGB ROI dimensions overflow")?;
         let mut output = vec![0u8; output_len];
+        crate::cv::configure_threads();
         let code = unsafe {
             forge_i420_roi_to_rgb(
                 self.yuv.as_ptr(),
@@ -271,9 +287,7 @@ impl VideoFrame {
 pub struct FfmpegDecoder {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<Scaler>,
-    output_size: (u32, u32),
-    codec_kind: Codec,
-    input_size: (u32, u32),
+    scaler_input: Option<(Pixel, u32, u32)>,
     hardware: bool,
     hardware_frames: u64,
 }
@@ -347,21 +361,41 @@ impl FfmpegDecoder {
         Ok(Self {
             decoder,
             scaler: None,
-            output_size: (width, height),
-            codec_kind,
-            input_size: (width, height),
+            scaler_input: None,
             hardware,
             hardware_frames: 0,
         })
     }
     pub fn decode(&mut self, data: &[u8], pts_us: i64) -> Result<Vec<VideoFrame>> {
-        let result = self.decode_packet(data, pts_us);
-        if result.is_err() && self.hardware {
-            tracing::warn!("VA-API decoding failed; retrying with software decoding");
-            *self = Self::open(self.codec_kind, self.input_size.0, self.input_size.1, false)?;
-            return self.decode_packet(data, pts_us);
+        // A failed hardware decoder cannot safely hand an arbitrary delta
+        // packet to a new software decoder. The session owns the complete
+        // stream boundary and will recover on a fresh keyframe.
+        self.decode_packet(data, pts_us)
+    }
+
+    pub(crate) fn uses_hardware(&self) -> bool {
+        self.hardware
+    }
+
+    pub(crate) fn software(codec_kind: Codec, width: u32, height: u32) -> Result<Self> {
+        Self::open(codec_kind, width, height, false)
+    }
+
+    fn scaler_for(&mut self, format: Pixel, size: (u32, u32)) -> Result<&mut Scaler> {
+        let key = (format, size.0, size.1);
+        if self.scaler_input != Some(key) || self.scaler.is_none() {
+            self.scaler = Some(Scaler::get(
+                format,
+                size.0,
+                size.1,
+                Pixel::YUV420P,
+                size.0,
+                size.1,
+                Flags::FAST_BILINEAR,
+            )?);
+            self.scaler_input = Some(key);
         }
-        result
+        Ok(self.scaler.as_mut().expect("scaler initialized"))
     }
 
     fn decode_packet(&mut self, data: &[u8], pts_us: i64) -> Result<Vec<VideoFrame>> {
@@ -436,20 +470,9 @@ impl FfmpegDecoder {
                 bail!("decoder returned invalid YUV420 dimensions")
             }
             let normalized = if decoded.format() != Pixel::YUV420P {
-                if self.scaler.is_none() || self.output_size != size {
-                    self.scaler = Some(Scaler::get(
-                        decoded.format(),
-                        size.0,
-                        size.1,
-                        Pixel::YUV420P,
-                        size.0,
-                        size.1,
-                        Flags::FAST_BILINEAR,
-                    )?);
-                    self.output_size = size;
-                }
                 let mut yuv = frame::Video::new(Pixel::YUV420P, size.0, size.1);
-                self.scaler.as_mut().unwrap().run(decoded, &mut yuv)?;
+                self.scaler_for(decoded.format(), size)?
+                    .run(decoded, &mut yuv)?;
                 Some(yuv)
             } else {
                 None
@@ -582,6 +605,15 @@ fn copy_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaler_is_recreated_when_only_source_pixel_format_changes() {
+        let mut decoder = FfmpegDecoder::software(Codec::H264, 16, 16).unwrap();
+        decoder.scaler_for(Pixel::NV12, (16, 16)).unwrap();
+        assert_eq!(decoder.scaler_input, Some((Pixel::NV12, 16, 16)));
+        decoder.scaler_for(Pixel::YUV422P, (16, 16)).unwrap();
+        assert_eq!(decoder.scaler_input, Some((Pixel::YUV422P, 16, 16)));
+    }
+
     #[test]
     fn vaapi_format_selects_hardware_surface() {
         use ffmpeg::ffi::AVPixelFormat::*;

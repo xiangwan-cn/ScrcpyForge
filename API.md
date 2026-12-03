@@ -1,9 +1,12 @@
 # Local API v1
 
-Default local base URL: `http://127.0.0.1:27180/api/v1`. For LAN clients,
-replace the host with the daemon's LAN address.
+Default local base URL: `http://127.0.0.1:27180/api/v2`. Optional LAN template acquisition uses the hostname and token in `~/.config/scrcpyforge/network.json`; it does not expose the full control API.
 
 All request and response bodies are JSON unless a route states otherwise.
+
+API v2 is the current contract. It does not expose a v1 route alias. Aggregate
+metrics use stable device IDs, pairing returns an explicit JSON result, and
+state includes the recent-run list without a separate compatibility flag.
 Serials are path parameters and must be URL-encoded (wireless and IPv6 serials
 can contain `:`, `[` and `]`). Successful action-only responses generally use
 `204 No Content` or `202 Accepted`.
@@ -38,17 +41,30 @@ browser Origin. Health and the root UI remain public.
 
 ### `GET /health`
 
-Returns service state and crate version.
+Returns service state, crate version, and the effective template Web URL. The URL comes from the configured LAN hostname when enabled, otherwise the actual local listener.
 
 ```json
-{"status":"ok","version":"0.1.0"}
+{"status":"ok","version":"0.1.0","web_url":"http://127.0.0.1:27180/"}
 ```
+
+LAN web mode restricts non-loopback clients to private/link-local TCP peers and the configured hostname. Only state, capabilities, frame acquisition and template region saving need the LAN bearer token; input, scripts and daemon shutdown are not exposed.
 
 ### `GET /capabilities`
 
 Returns the API version, scrcpy server version, codecs, vision modes, Lua
-version, preview modes, capture profiles, ETag support, and performance
-profiles supported by this daemon.
+version, preview modes and profiles, fixed capture profiles, ETag support,
+and latest-frame script delivery (`script_delivery: "latest_capture_frame"`).
+
+`capture_profiles` contains the three fixed presets. `default_capture_profile`
+and `default_capture` reflect the configured preset and its short-edge ceiling/FPS/bitrate (`short_edge: null` means native). Per-session `capture.max_size` is the resolved scrcpy long-edge argument, zero for unscaled native capture. `capture.script_size_override` indicates a script-owned geometry different from the preset; the profile, FPS and bitrate are unchanged.
+`script_capture_size` lists the supported Lua header size modes.
+`vision_acceleration` reports the configured compute mode, GPU availability
+after probing, number of coarse score maps actually used from CPU/GPU,
+qualification probes, fallbacks, and qualified CPU/GPU workload shapes.
+`gpu_workspace_active` distinguishes an allocated GPU workspace from a
+previously qualified device whose idle resources have been released.
+These process-wide diagnostic counters do not count GPU warmup maps or small
+ROI matches and do not change the capture configuration.
 
 ### `GET /state`
 
@@ -66,19 +82,20 @@ when the stable state has not changed.
   "devices": [],
   "sessions": [],
   "runs": [],
-  "scripts": ["example_all_api"]
+  "scripts": ["example_all_api"],
+  "script_catalog_available": true
 }
 ```
 
 ### `GET /metrics`
 
 Returns the current metrics for every tracked session as an object keyed by
-serial. This representation is intentionally separate from `/state`, so its
+stable `device_id`. This representation is intentionally separate from `/state`, so its
 rolling FPS, frame sequence, and counters can update without invalidating the
 stable state ETag.
 
 ```json
-{"DEVICE_SERIAL":{"decoded_fps":59.8,"latest_frame_seq":1200,"activity_state":"active"}}
+{"DEVICE_ID":{"decoded_fps":59.8,"latest_frame_seq":1200,"activity_state":"active"}}
 ```
 
 ### `POST /shutdown`
@@ -154,10 +171,10 @@ dialog. The code must contain exactly six digits. The daemon sends it to
 
 After pairing, the daemon waits for ADB's automatic connection. If necessary,
 it discovers the separate `_adb-tls-connect._tcp` endpoint for the same host,
-connects it, and returns the refreshed device array. The response header
-`X-ScrcpyForge-Connected` distinguishes completed pairing from a verified
-online connection; clients should request the separate connection address if
-it is false. Pairing and connection ports are not interchangeable. The state
+connects it, and returns an object containing the refreshed `devices` array
+and a `connected` boolean. When `connected` is false, pairing succeeded but
+clients should request the separate connection address. Pairing and
+connection ports are not interchangeable. The state
 response includes recent script terminal/error records and a script catalogue
 availability flag; session IDs also scope frame validators across reconnects.
 
@@ -207,20 +224,20 @@ All fields are optional. Unknown codec strings return `400`.
 
 ```json
 {
-  "codec":"h264",
-  "max_size":1280,
-  "bit_rate":8000000,
-  "max_fps":60
+  "profile":"eco"
 }
 ```
 
 The server jar is selected by daemon configuration (`SCRCPYFORGE_SERVER_JAR`)
-and cannot be supplied by a request. Defaults are H.264, maximum dimension
-1280, 8 Mbps, 60 fps, automatic encoder, and stay-awake disabled. `profile`
+and cannot be supplied by a request. Defaults are H.264, short-edge ceiling 720p, 2 Mbps, 15 FPS, automatic encoder, and stay-awake disabled. `profile`
 may be `eco`, `balanced`, or `realtime` to
-select the corresponding capture defaults; explicitly supplied size, bitrate,
+select the corresponding fixed capture defaults; omitted `profile` uses the
+saved per-device preset, or the configured default (eco). `auto` is not a capture preset; it
+remains a preview scheduling mode only. Explicit `max_size` overrides the preset with a long-edge limit (zero for native); the daemon normally derives the limit from the logical display size. Explicitly supplied size, bitrate,
 or FPS values take precedence. Starting an already-running session is
-idempotent. The daemon automatically starts a default session when a connected
+idempotent and returns its actual `capture` settings; it does not resize or
+restart the stream. Stop and start the session to change its capture preset.
+The daemon automatically starts a default session when a connected
 device is discovered; this endpoint remains available for an explicit retry or
 capture override. New sessions use `five_seconds` preview mode by default.
 
@@ -248,6 +265,19 @@ for an explicit retry after a manual stop or a startup failure.
 Stops every tracked script and session, including sessions whose device has
 already disappeared from the latest ADB scan. Returns `204 No Content`.
 
+### `POST /sessions/{serial}/capture-profile`
+
+```json
+{"profile":"balanced"}
+```
+
+Presets: `eco` (short edge 720p/15 FPS), `balanced` (short edge 960p/30 FPS),
+`realtime` (native/60 FPS). Saves the selection by physical device ID in
+`capture-profiles.json` under the daemon data directory. A different preset
+rebuilds the session while preserving preview settings; a running script
+returns `409` and must be stopped first. A failed rebuild retains the saved
+choice for the next automatic connection. Encoder-error downsizing is disabled.
+
 ### `POST /sessions/{serial}/preview-mode`
 
 ```json
@@ -257,21 +287,15 @@ already disappeared from the latest ADB scan. Returns `204 No Content`.
 Modes are `realtime`, `five_seconds`, and `off`. An unknown value returns `400`.
 Returns `204 No Content`.
 
-### `POST /sessions/{serial}/script-profile`
+### `POST /sessions/{serial}/preview-profile`
 
-Sets Lua/frame-delivery performance independently of preview.
+Sets JPEG preview performance independently of capture and scripts.
 
 ```json
-{"profile":"auto"}
+{"profile":"eco"}
 ```
 
 Profiles are `auto`, `eco`, `balanced`, and `realtime`. Returns `204`.
-`POST /sessions/{serial}/profile` is a compatibility alias for this endpoint.
-
-### `POST /sessions/{serial}/preview-profile`
-
-Sets JPEG preview performance independently of scripts. It accepts the same
-profile body and returns `204 No Content`.
 
 ### `GET /sessions/{serial}/metrics`
 
@@ -279,6 +303,11 @@ Returns cumulative counts and rolling performance data. `latest_frame_seq` is
 the decoder sequence used by frame-driven scripts; `preview_leases` reports
 active WebSocket/HTTP preview consumers, and `activity_state` is `active`,
 `idle_grace`, or `suspended`.
+
+`dropped_script_frames` counts published pending frames that were replaced
+or invalidated before the script claimed them. Every decoded frame is offered
+to the single latest-only script slot; an in-flight callback and timer rescans
+are counted separately.
 
 ```json
 {
@@ -304,6 +333,8 @@ active WebSocket/HTTP preview consumers, and `activity_state` is `active`,
   "video_packet_errors":0,
   "video_decode_errors":0,
   "video_dimension_changes":1,
+  "video_epoch":3,
+  "video_resets":1,
   "last_video_error":null,
   "latest_frame_seq":1200,
   "preview_leases":1,
@@ -311,7 +342,6 @@ active WebSocket/HTTP preview consumers, and `activity_state` is `active`,
   "script_active":true,
   "activity_state":"active",
   "idle_for_ms":0,
-  "profile":"auto",
   "preview_profile":"eco"
 }
 ```
@@ -337,12 +367,16 @@ route only while acquiring a template and does not keep preview WebSockets open.
 
 Crops the latest decoded frame and saves a PNG. The capture request temporarily
 keeps frame demand active even when preview mode is `off`. Coordinates are
-`x1,y1,x2,y2`. Supply either a safe template `name` or `path`; `path` must be a
+`x1,y1,x2,y2`. Include the `session_id` from the captured frame's
+`X-ScrcpyForge-Session-Id` HTTP/preview-WebSocket response header, and its
+decoded `frame_width`/`frame_height`. A changed session or geometry returns
+`409 Conflict` so an old selection cannot crop a new capture size. Supply
+either a safe template `name` or `path`; `path` must be a
 relative `.png` path under the templates directory. Absolute paths, parent
 components, symbolic-link parents, and symbolic-link outputs are rejected.
 
 ```json
-{"name":"confirm_button","x1":100,"y1":200,"x2":300,"y2":260}
+{"session_id":"550e8400-e29b-41d4-a716-446655440000","frame_width":1280,"frame_height":720,"name":"confirm_button","x1":100,"y1":200,"x2":300,"y2":260}
 ```
 
 ```json
@@ -370,13 +404,23 @@ Returns sorted names of valid script directories.
 
 ### `POST /scripts/run`
 
-Runs submitted Lua source on a session that is already active. The optional
+Runs submitted Lua source on an online device, creating or replacing the
+capture session first if necessary. The optional
 `name` also selects that named script directory as the trusted `forge.asset()`
 root; omit it for anonymous source.
 
 ```json
 {"serial":"DEVICE_SERIAL","source":"function on_frame(frame) end","name":null}
 ```
+
+The optional first-header directive `-- @capture_size long_edge=1280`,
+`-- @capture_size short_edge=720`, or `-- @capture_size native` requests a
+script-owned capture size. It is validated before the previous run is stopped.
+The selected device preset still determines FPS and bitrate. Without a
+directive, use the preset geometry. A stopped or failed script releases its
+override; the daemon restores the selected preset asynchronously. Invalid
+directives return `400 Bad Request`; an unavailable requested geometry is not
+silently replaced with a smaller capture.
 
 Returns `202 Accepted`:
 
@@ -386,7 +430,8 @@ Returns `202 Accepted`:
 
 ### `POST /scripts/run-named`
 
-Loads the current named file contents and runs it on one active session.
+Loads the current named file contents and runs it on one online device, using
+the same capture preparation and optional Lua header as `/scripts/run`.
 
 ```json
 {"serial":"DEVICE_SERIAL","name":"example_all_api"}
@@ -396,7 +441,7 @@ Returns the same `202` response as `/scripts/run`.
 
 ### `POST /scripts/run-all`
 
-Runs one named script on every currently active session.
+Runs one named script on every online device, preparing its capture independently.
 
 ```json
 {"name":"example_all_api"}
@@ -461,6 +506,6 @@ Lagging event clients skip old messages and continue with new events.
 
 ## Versioning
 
-The `/api/v1` prefix is the compatibility boundary between the daemon and its
+The `/api/v2` prefix is the compatibility boundary between the daemon and its
 independently updated clients. Additive fields may appear within v1; clients
 should ignore fields they do not recognize.

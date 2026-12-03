@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -12,7 +12,10 @@ use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 
 use crate::{
     adb::{mdns_instance, Adb, AdbTarget},
-    session::{ScrcpySession, SessionOptions},
+    session::{
+        options::{CaptureProfile, SessionOptions},
+        ScrcpySession,
+    },
     DeviceInfo, DeviceState, ForgeEvent, InputAction, PairingService,
 };
 
@@ -22,6 +25,7 @@ pub struct DeviceManager {
     devices: Arc<RwLock<Vec<DeviceInfo>>>,
     events: broadcast::Sender<ForgeEvent>,
     sessions: Arc<RwLock<HashMap<String, Arc<ScrcpySession>>>>,
+    capture_preferences: Arc<std::sync::Mutex<BTreeMap<String, CaptureProfile>>>,
     start_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     // A scan can involve ADB plus an mDNS browse. Serialize all callers so a
     // button click cannot start a second expensive discovery while the
@@ -48,6 +52,7 @@ struct IdentityEntry {
     model: Option<String>,
 }
 
+#[derive(serde::Serialize)]
 pub struct PairOutcome {
     pub devices: Vec<DeviceInfo>,
     pub connected: bool,
@@ -61,6 +66,7 @@ impl DeviceManager {
             devices: Arc::new(RwLock::new(Vec::new())),
             events,
             sessions: Default::default(),
+            capture_preferences: Default::default(),
             start_locks: Default::default(),
             scan_gate: Arc::new(Mutex::new(())),
             mdns_last_probe: Default::default(),
@@ -122,6 +128,48 @@ impl DeviceManager {
         target: String,
         options: SessionOptions,
     ) -> Result<Arc<ScrcpySession>> {
+        self.open_session(target, options, false, false).await
+    }
+
+    pub async fn start_preferred_session(
+        &self,
+        target: String,
+        options: SessionOptions,
+    ) -> Result<Arc<ScrcpySession>> {
+        self.open_session(target, options, true, false).await
+    }
+
+    pub async fn replace_capture_session(
+        &self,
+        target: String,
+        options: SessionOptions,
+    ) -> Result<Arc<ScrcpySession>> {
+        self.open_session(target, options, false, true).await
+    }
+
+    pub fn capture_preference(&self, device_id: &str) -> Option<CaptureProfile> {
+        self.capture_preferences
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .copied()
+    }
+
+    pub fn capture_preferences(&self) -> BTreeMap<String, CaptureProfile> {
+        self.capture_preferences.lock().unwrap().clone()
+    }
+
+    pub fn set_capture_preferences(&self, values: BTreeMap<String, CaptureProfile>) {
+        *self.capture_preferences.lock().unwrap() = values;
+    }
+
+    async fn open_session(
+        &self,
+        target: String,
+        mut options: SessionOptions,
+        prefer: bool,
+        replace: bool,
+    ) -> Result<Arc<ScrcpySession>> {
         anyhow::ensure!(
             !self.stopping_all.load(Ordering::Acquire),
             "session manager is stopping all sessions"
@@ -146,14 +194,40 @@ impl DeviceManager {
                 .await
                 .filter(|d| d.state == DeviceState::Device)
                 .ok_or_else(|| anyhow::anyhow!("device is no longer online"))?;
+            // Resolve saved capture settings only after acquiring the same
+            // per-device lock as a manual capture switch. A queued auto-start
+            // can therefore never resurrect an earlier capture geometry.
+            if prefer {
+                if let Some(profile) = self.capture_preference(&key) {
+                    options = SessionOptions::with_capture_profile(profile);
+                }
+            }
+            let mut preview = None;
             if let Some(existing) = self.session(&key).await {
-                return Ok(existing);
+                if !replace || options.matches_capture(existing.capture) {
+                    return Ok(existing);
+                }
+                let (_, script_active, _, preview_profile, preview_mode) =
+                    existing.frames.stable_state_now();
+                anyhow::ensure!(
+                    !script_active,
+                    "stop the script before switching capture preset"
+                );
+                preview = Some((preview_profile, preview_mode));
+                options.codec = existing.codec;
             }
             let old = self.sessions.write().await.remove(&key);
             if let Some(old) = old {
                 let _ = old.shutdown().await;
+                let _ = self.events.send(ForgeEvent::SessionChanged {
+                    device_id: key.clone(),
+                });
             }
             let session = Arc::new(ScrcpySession::connect_device(device.clone(), options).await?);
+            if let Some((profile, mode)) = preview {
+                session.frames.set_preview_profile_now(profile);
+                session.frames.set_preview_mode_now(mode);
+            }
             // The inventory could change during the scrcpy handshake. Publish
             // only if the selected physical device and exact route still match.
             let devices = self.devices.read().await;

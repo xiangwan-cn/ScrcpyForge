@@ -3,6 +3,8 @@ const INJECT_TEXT: u8 = 1;
 const INJECT_TOUCH: u8 = 2;
 const BACK_OR_SCREEN_ON: u8 = 4;
 const SET_SCREEN_POWER_MODE: u8 = 10;
+// scrcpy v5.x TYPE_RESET_VIDEO is a one-byte, payload-free control message.
+const RESET_VIDEO: u8 = 17;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -67,6 +69,10 @@ pub fn screen_power(mode: u8) -> [u8; 2] {
     [SET_SCREEN_POWER_MODE, mode]
 }
 
+pub fn reset_video() -> [u8; 1] {
+    [RESET_VIDEO]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +81,6 @@ mod tests {
         assert_eq!(keycode(4, 0, 0).len(), 14);
         assert_eq!(touch(TouchAction::Down, 1, 2, 1080, 2400).len(), 32);
         assert_eq!(text("中").len(), 8);
+        assert_eq!(reset_video(), [17]);
     }
 }

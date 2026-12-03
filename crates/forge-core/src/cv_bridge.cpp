@@ -1,10 +1,13 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <vector>
+#include "cv_backend.hpp"
 
 extern "C" {
 struct ForgeTemplate {
@@ -56,7 +59,13 @@ int32_t forge_i420_roi_to_rgb(const uint8_t *yuv, int32_t width, int32_t height,
       return -1;
     const int roi_width = x2 - x1;
     const int roi_height = y2 - y1;
-    std::vector<uint8_t> packed(static_cast<size_t>(roi_width) * roi_height * 3 / 2);
+    const size_t packed_size = static_cast<size_t>(roi_width) * roi_height * 3 / 2;
+    // Persistent ROIs are converted frequently. Reuse their small staging
+    // buffer without pinning an arbitrarily large allocation to each thread.
+    thread_local std::vector<uint8_t> roi_scratch;
+    std::vector<uint8_t> large_roi;
+    auto &packed = packed_size <= 1024 * 1024 ? roi_scratch : large_roi;
+    packed.resize(packed_size);
     const size_t frame_y_size = static_cast<size_t>(width) * height;
     for (int row = 0; row < roi_height; ++row) {
       std::copy_n(yuv + static_cast<size_t>(y1 + row) * width + x1, roi_width,
@@ -112,12 +121,9 @@ int32_t forge_match_template_rgb(
     cv::Mat search = image(cv::Rect(x1, y1, x2 - x1, y2 - y1));
     constexpr int coarse_scale = 3;
     thread_local cv::Mat coarse_search, coarse_templ, coarse_scores, scores;
-    if (best_only != 0) {
-      cv::resize(search, coarse_search,
-                 cv::Size(std::max(2, search.cols / coarse_scale),
-                          std::max(2, search.rows / coarse_scale)),
-                 0, 0, cv::INTER_AREA);
-    }
+    bool coarse_search_ready = false;
+    static std::atomic<uint64_t> next_image_key{1};
+    const auto image_key = next_image_key.fetch_add(1, std::memory_order_relaxed);
 
     std::vector<ForgeMatch> found;
     found.reserve(std::min<int32_t>(capacity, template_count));
@@ -131,16 +137,26 @@ int32_t forge_match_template_rgb(
                     const_cast<uint8_t *>(item.data));
 
       if (best_only) {
-        cv::resize(templ, coarse_templ,
-                   cv::Size(std::max(2, templ.cols / coarse_scale),
-                            std::max(2, templ.rows / coarse_scale)),
-                   0, 0, cv::INTER_AREA);
         ForgeMatch best{};
         double best_score = -1.0;
-        if (coarse_templ.cols < coarse_search.cols &&
-            coarse_templ.rows < coarse_search.rows) {
-          cv::matchTemplate(coarse_search, coarse_templ, coarse_scores,
-                            cv::TM_CCOEFF_NORMED);
+        const size_t positions = static_cast<size_t>(search.cols - templ.cols + 1) *
+                                 (search.rows - templ.rows + 1);
+        // Tracking ROIs are typically only a few template widths/heights.
+        // Exact matching here eliminates downscaling and repeated candidate
+        // searches, and cannot miss a better match within the requested ROI.
+        const bool small_roi = search.total() <= 65536 && positions <= 16384;
+        const cv::Size coarse_size(std::max(2, search.cols / coarse_scale),
+                                   std::max(2, search.rows / coarse_scale));
+        const cv::Size template_size(std::max(2, templ.cols / coarse_scale),
+                                     std::max(2, templ.rows / coarse_scale));
+        if (!small_roi && template_size.width < coarse_size.width &&
+            template_size.height < coarse_size.height) {
+          if (!coarse_search_ready) {
+            cv::resize(search, coarse_search, coarse_size, 0, 0, cv::INTER_AREA);
+            coarse_search_ready = true;
+          }
+          cv::resize(templ, coarse_templ, template_size, 0, 0, cv::INTER_AREA);
+          forge::coarse_scores(coarse_search, coarse_templ, coarse_scores, image_key);
           // Keep several coarse peaks so a small target is not discarded by
           // one unrelated global maximum.
           for (int candidate = 0;
@@ -174,6 +190,9 @@ int32_t forge_match_template_rgb(
                         point.y + top + y1 + item.height / 2, item.width,
                         item.height, static_cast<float>(score), i};
               }
+              // Normalized correlation cannot beat a perfect match.
+              if (best_score >= 1.0)
+                break;
             }
             const int suppress_x = std::max(
                 0, std::min(coarse_scores.cols - 1,
@@ -188,7 +207,7 @@ int32_t forge_match_template_rgb(
             if (suppress_w > 0 && suppress_h > 0)
               coarse_scores(cv::Rect(suppress_x, suppress_y, suppress_w,
                                      suppress_h))
-                  .setTo(-1.0f);
+                  .setTo(-std::numeric_limits<float>::infinity());
           }
         } else {
           // An exactly-sized template produces a valid 1x1 result even when

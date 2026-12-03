@@ -31,6 +31,7 @@ fn main() {
         .std("c++17")
         .include(include)
         .file("src/cv_bridge.cpp")
+        .file("src/cv_backend.cpp")
         .compile("forge_cv_bridge");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=opencv_core");
@@ -42,6 +43,8 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../../third_party/opencv-root/usr/lib");
     }
     println!("cargo:rerun-if-changed=src/cv_bridge.cpp");
+    println!("cargo:rerun-if-changed=src/cv_backend.cpp");
+    println!("cargo:rerun-if-changed=src/cv_backend.hpp");
     println!("cargo:rerun-if-env-changed=OPENCV_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=OPENCV_LIB_DIR");
 }

@@ -21,7 +21,7 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let base = format!(
-        "http://{}/api/v1",
+        "http://{}/api/v2",
         std::env::var("SCRCPYFORGE_ADDR").unwrap_or_else(|_| "127.0.0.1:27180".into())
     );
     let client = reqwest::Client::builder()

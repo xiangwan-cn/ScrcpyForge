@@ -12,6 +12,25 @@
 声明式 API 是 Lua 标准库，不包含应用或游戏的业务硬编码。完整可运行的中文注释
 见 `scripts/example_all_api/script.lua`。
 
+## 脚本指定采集尺寸
+
+如果模板和像素坐标依赖特定画面大小，可在文件开头的普通 Lua 注释中声明一次：
+
+```lua
+-- @capture_size long_edge=1280
+function on_frame(frame)
+    -- 使用实际 frame.width / frame.height
+end
+```
+
+也可以声明 `-- @capture_size short_edge=720` 或 `-- @capture_size native`。
+长边/短边参数为 240–8192 像素的上限，按设备实际显示比例计算，不裁切、不拉伸、不放大。
+声明必须位于任何 Lua 语句或长注释之前；不声明则使用设备选定档位的尺寸。
+**FPS 和码率始终由采集档位决定**（节能 15、均衡 30、实时 60 FPS），脚本不能覆盖它们。
+后端在执行任何 Lua 代码之前准备所需采集会话，配置相同时复用会话；脚本停止或异常退出后恢复所选档位的尺寸。
+脚本的尺寸覆盖不会写入设备档位偏好，也不会在运行途中动态切换。
+`forge.screen_size()` 可在脚本启动时读取实际编码后的宽高。
+
 ## 可移植资源
 
 命名脚本位于 `scripts/<脚本名>/script.lua`，模板建议放在相同目录或其子目录：
@@ -22,14 +41,14 @@ local button = forge.asset("images/button.png")
 
 `forge.asset()` 只接受脚本目录内的相对路径，拒绝绝对路径和 `..`，因此脚本包可在
 Linux、Windows、macOS 间直接迁移。`forge.script_dir` 提供当前脚本目录。通过
-`/api/v1/scripts/run` 直接提交的匿名源码没有可信资源根目录，不能使用该函数。
+`/api/v2/scripts/run` 直接提交的匿名源码没有可信资源根目录，不能使用该函数。
 
 ## 声明式识别
 
 ```lua
 forge.vision {
     threshold = 0.85,                 -- 默认匹配阈值
-    roi = {0, 0, 1280, 720},          -- 可省略，格式为 x1,y1,x2,y2
+    -- roi 可省略，默认全屏；指定区域时按当前 frame.width/frame.height 计算
     action_delay_ms = 500,            -- 命中后等待 500ms 再执行动作
     action = {type = "tap", radius = 4},
     targets = {                       -- 顺序就是匹配优先级
@@ -65,9 +84,13 @@ forge.vision {
 `scan_persistent_roi`，不会在 miss 时自动扩大或回退全屏。删除对应设备的状态文件即可重新学习位置。
 `tracking = false` 可关闭位置记忆并始终使用全屏路径。
 
-`action_delay_ms`（或目标同名配置）只延迟动作执行，延迟期间仍会继续匹配并更新中心。
-`cooldown_ms` 默认为 0（不等待）；配置为正数时，只有动作成功后才开始该等待，
+`action_delay_ms`（或目标同名配置）只延迟动作执行，延迟期间仍会继续匹配并更新中心；
+目标消失、禁用或者视频参考链重置时取消待执行动作，到期时必须在当前帧再次命中。
+`cooldown_ms` 默认为 0（不等待），目标未配置时继承顶层值，显式 0 可覆盖顶层冷却；
+配置为正数时，只有动作成功后才开始该等待，
 等待期间不匹配；动作失败或没有动作不会启动等待。
+指定的 ROI 如果无法与当前帧相交，则跳过该目标，不自动扩大到全屏；
+彩色 ROI 匹配也严格使用指定边界。
 目标默认 `rearm = "disappear"`，等待结束后需连续若干次未命中才允许同一实例再次点击；
 需要固定周期点击且目标持续存在时可改为 `rearm = "timer"`。设置 `rescan_interval_ms`
 后，声明式引擎会在没有新视频帧时低频重检同一最新帧（非零值限制在 50–60000ms）。
@@ -85,6 +108,7 @@ forge.vision {
 ## 帧 API
 
 - `frame.width`、`frame.height`、`frame.pts_us`、`frame.frame_seq`
+- `frame.video_epoch`：当前视频参考链代次，重置或恢复时变化
 - `frame.rescan` / `frame.rescan_reason`：静止画面的定时重检及原因
 - `frame:pixel(x, y)`：返回 RGBA
 - `frame:find(path, threshold [, roi])`：单尺度最佳匹配
@@ -110,20 +134,16 @@ forge.vision {
 - `forge.press_key(...)`、`forge.press_back()`、`forge.input_text(text)`
 - `forge.screen_size()`、`forge.wait(ms)`
 - `forge.serial()`、`forge.device_name`、`forge.monotonic_ms()`、`forge.log(text)`
-- `forge.performance_profile()`：`auto/eco/balanced/realtime`
-- `forge.recommended_interval_ms()`：当前性能档位建议值（仅用于调度统计）
+- `forge.capture_settings()`：当前会话固定采集参数表 `{profile, short_edge, max_size, max_fps, bit_rate, script_size_override}`，`profile` 为 `eco/balanced/realtime`，`short_edge` 为请求上限（未指定短边时为 nil），`max_size` 为换算后的 scrcpy 长边限制（0 为不缩放），`script_size_override` 表示脚本请求的尺寸与档位默认尺寸不同。
 - `forge.KEY_BACK`、`KEY_HOME`、`KEY_ENTER` 等 Android 键值常量
 
 输入优先使用当前 scrcpy 控制通道，不为每次动作创建 ADB 子进程。单次滑动/长按最多
 持续 60 秒，文本最多 4 KiB，多指最多 10 个指针；超限会在动作发送前失败。脚本文件每次启动
 时重新读取，修改后无需重启后端；可用 `SCRCPYFORGE_SCRIPTS_DIR` 更改脚本根目录。
 
-声明式视觉匹配按每个回调执行；`interval_ms` 和性能档位建议值不再把重复帧或相似帧
-过滤掉。基准测试脚本直接使用底层 API，不受档位节流影响。
-
-脚本性能与预览性能彼此独立。`script-profile` 只影响上述 Lua 建议间隔，
-`preview-profile` 只影响 JPEG/WebSocket 刷新率；关闭或降低预览不会降低解码帧率，
-脚本仍然接收最新解码帧。
+声明式视觉匹配按每个回调执行，自动接收最新解码帧。脚本慢于采集时覆盖待处理槽，
+不积压旧帧；`interval_ms` 仅用于策略调度统计，不另设脚本限帧档位。
+`preview-profile` 只影响 JPEG/WebSocket 刷新率，降低或关闭预览不会降低脚本接收帧率。
 
 声明式视觉不会使用 `scene_gate` 或相同 `frame_seq` 跳过模板匹配；设置
 `rescan_interval_ms` 后仍可对没有新视频帧的静止画面按需重检。
