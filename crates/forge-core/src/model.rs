@@ -13,11 +13,32 @@ pub enum DeviceState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub serial: String,
+    /// Stable, opaque physical identity; empty only for raw/legacy ADB records.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
+    /// Other transport names and verified connection endpoints for this device.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub state: DeviceState,
     pub product: Option<String>,
     pub model: Option<String>,
     pub transport_id: Option<String>,
     pub wireless: bool,
+}
+
+impl DeviceInfo {
+    pub fn key(&self) -> &str {
+        if self.device_id.is_empty() {
+            &self.serial
+        } else {
+            &self.device_id
+        }
+    }
+    pub fn matches_target(&self, target: &str) -> bool {
+        self.key() == target
+            || self.serial == target
+            || self.aliases.iter().any(|alias| alias == target)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +120,7 @@ impl InputAction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ForgeEvent {
     DeviceSnapshot { devices: Vec<DeviceInfo> },
+    SessionChanged { device_id: String },
     ScriptStarted { run_id: Uuid, serial: String },
     ScriptLog { run_id: Uuid, message: String },
     ScriptStopped { run_id: Uuid, error: Option<String> },

@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 use crate::{DeviceInfo, DeviceState, InputAction, PairingService};
+use sha2::{Digest, Sha256};
 
 const CONNECT_SERVICE: &str = "_adb-tls-connect._tcp";
 const PAIRING_SERVICE: &str = "_adb-tls-pairing._tcp";
@@ -24,6 +25,38 @@ pub struct Adb {
     program: String,
 }
 
+/// An ADB target is a transport, not a physical identity. Prefer the exact
+/// transport ID for operations and cleanup; names can be ambiguous or reused.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdbTarget {
+    pub serial: String,
+    pub transport_id: Option<String>,
+}
+impl AdbTarget {
+    pub fn serial(serial: impl Into<String>) -> Self {
+        Self {
+            serial: serial.into(),
+            transport_id: None,
+        }
+    }
+    pub fn from_device(device: &DeviceInfo) -> Self {
+        Self {
+            serial: device.serial.clone(),
+            transport_id: device.transport_id.clone(),
+        }
+    }
+    pub fn selector(&self) -> [&str; 2] {
+        match self
+            .transport_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        {
+            Some(id) => ["-t", id],
+            None => ["-s", &self.serial],
+        }
+    }
+}
+
 impl Default for Adb {
     fn default() -> Self {
         Self {
@@ -33,6 +66,11 @@ impl Default for Adb {
 }
 
 impl Adb {
+    #[cfg(test)]
+    pub(crate) fn test_program(program: String) -> Self {
+        Self { program }
+    }
+
     pub async fn output(&self, args: &[&str]) -> Result<Vec<u8>> {
         let mut command = Command::new(&self.program);
         command
@@ -65,6 +103,35 @@ impl Adb {
         Ok(stdout)
     }
 
+    pub async fn output_for(&self, target: &AdbTarget, args: &[&str]) -> Result<Vec<u8>> {
+        let mut all = target.selector().to_vec();
+        all.extend_from_slice(args);
+        self.output(&all).await
+    }
+
+    /// Probe only already-authorized transports. Missing/placeholder serials
+    /// are not evidence for merging devices; do not group by product/model.
+    pub async fn physical_identity(&self, device: &DeviceInfo) -> Option<String> {
+        let target = AdbTarget::from_device(device);
+        let probe = async {
+            for property in ["ro.serialno", "ro.boot.serialno"] {
+                if let Ok(bytes) = self
+                    .output_for(&target, &["shell", "getprop", property])
+                    .await
+                {
+                    if let Some(id) = hardware_identity(&bytes, device) {
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub async fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let bytes = self.output(&["devices", "-l"]).await?;
         Ok(String::from_utf8_lossy(&bytes)
@@ -88,13 +155,20 @@ impl Adb {
         .with_context(|| format!("wireless ADB endpoint did not respond: {endpoint}"))?
         .with_context(|| format!("wireless ADB endpoint is unavailable: {endpoint}"))?;
         drop(stream);
-        tokio::time::timeout(Duration::from_secs(3), self.output(&["connect", endpoint]))
-            .await
-            .with_context(|| format!("adb connect timed out: {endpoint}"))??;
+        let output =
+            tokio::time::timeout(Duration::from_secs(3), self.output(&["connect", endpoint]))
+                .await
+                .with_context(|| format!("adb connect timed out: {endpoint}"))??;
+        let response = String::from_utf8_lossy(&output).to_ascii_lowercase();
+        if !response.lines().any(|line| {
+            line.starts_with("connected to ") || line.starts_with("already connected to ")
+        }) {
+            bail!("adb did not confirm a connection to {endpoint}");
+        }
         Ok(())
     }
 
-    pub async fn pair(&self, endpoint: &str, code: &str) -> Result<()> {
+    pub async fn pair(&self, endpoint: &str, code: &str) -> Result<Option<String>> {
         validate_endpoint(endpoint)?;
         if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
             bail!("pairing code must contain exactly six digits");
@@ -130,6 +204,7 @@ impl Adb {
         if !status.success()
             || stdout.to_ascii_lowercase().contains("failed")
             || stderr.to_ascii_lowercase().contains("failed")
+            || !stdout.to_ascii_lowercase().contains("successfully paired")
         {
             let message = if stderr.trim().is_empty() {
                 bounded_diagnostic(&stdout_bytes)
@@ -138,28 +213,24 @@ impl Adb {
             };
             bail!("adb pair failed: {}", message.replace(code, "******"));
         }
-        Ok(())
+        // Preserve the pairing GUID, when adb provides it, to match the
+        // exact TLS service rather than another device at the same host.
+        let guid = stdout
+            .split_once("[guid=")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(guid, _)| guid.trim().to_owned())
+            .filter(|guid| !guid.is_empty());
+        Ok(guid)
     }
 
-    pub async fn mdns_endpoints(&self) -> Result<Vec<String>> {
+    pub async fn mdns_connect_services(&self) -> Result<Vec<PairingService>> {
         if let Ok(bytes) = self.output(&["mdns", "services"]).await {
-            let endpoints: Vec<_> = parse_mdns_services(&bytes, CONNECT_SERVICE)
-                .into_iter()
-                .map(|service| service.endpoint)
-                .collect();
-            if !endpoints.is_empty() {
-                return Ok(endpoints);
+            let services = parse_mdns_services(&bytes, CONNECT_SERVICE);
+            if !services.is_empty() {
+                return Ok(services);
             }
         }
-        // 部分发行版的 adb 未编译 mDNS host service。直接浏览 DNS-SD，
-        // 仍可发现已配对且开启“无线调试”的设备，无需用户追踪动态端口。
-        Ok(
-            tokio::task::spawn_blocking(|| discover_adb_mdns(CONNECT_SERVICE))
-                .await??
-                .into_iter()
-                .map(|service| service.endpoint)
-                .collect(),
-        )
+        tokio::task::spawn_blocking(|| discover_adb_mdns(CONNECT_SERVICE)).await?
     }
 
     pub async fn pairing_services(&self) -> Result<Vec<PairingService>> {
@@ -173,8 +244,12 @@ impl Adb {
     }
 
     pub async fn screenshot(&self, serial: &str) -> Result<Vec<u8>> {
+        self.screenshot_target(&AdbTarget::serial(serial)).await
+    }
+
+    pub async fn screenshot_target(&self, target: &AdbTarget) -> Result<Vec<u8>> {
         let output = self
-            .output(&["-s", serial, "exec-out", "screencap", "-p"])
+            .output_for(target, &["exec-out", "screencap", "-p"])
             .await?;
         if output.len() > 16 * 1024 * 1024 {
             bail!("ADB screenshot exceeds 16 MiB")
@@ -188,13 +263,12 @@ impl Adb {
     }
 
     pub async fn input(&self, serial: &str, action: &InputAction) -> Result<()> {
+        self.input_target(&AdbTarget::serial(serial), action).await
+    }
+
+    pub async fn input_target(&self, target: &AdbTarget, action: &InputAction) -> Result<()> {
         action.validate().map_err(anyhow::Error::msg)?;
-        let mut owned = vec![
-            "-s".to_string(),
-            serial.to_string(),
-            "shell".into(),
-            "input".into(),
-        ];
+        let mut owned = vec!["shell".into(), "input".into()];
         match action {
             InputAction::Tap { x, y } => owned.extend(["tap".into(), x.to_string(), y.to_string()]),
             InputAction::Swipe {
@@ -215,7 +289,7 @@ impl Adb {
             InputAction::Key { code } => owned.extend(["keyevent".into(), code.to_string()]),
         }
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        self.output(&refs).await.map(|_| ())
+        self.output_for(target, &refs).await.map(|_| ())
     }
 }
 
@@ -422,29 +496,34 @@ fn discover_adb_mdns(service_type: &str) -> Result<Vec<PairingService>> {
     Ok(services)
 }
 
+pub(crate) fn mdns_instance(serial: &str) -> Option<&str> {
+    serial
+        .trim_end_matches('.')
+        .strip_suffix("._adb-tls-connect._tcp")
+}
+
 fn parse_mdns_services(bytes: &[u8], service_type: &str) -> Vec<PairingService> {
     let mut services = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let Some(index) = fields
-            .iter()
-            .position(|field| field.trim_end_matches('.') == service_type)
-        else {
+        // The service instance can contain spaces (e.g. a DNS-SD conflict
+        // suffix). Look for the service type and preserve the whole name.
+        let Some((name, rest)) = line.split_once(service_type) else {
             continue;
         };
-        let (Some(name), Some(endpoint)) = (
-            index.checked_sub(1).and_then(|i| fields.get(i)),
-            fields.get(index + 1),
-        ) else {
+        let Some(endpoint) = rest.trim_start_matches('.').split_whitespace().next() else {
             continue;
         };
+        let name = name.trim();
+        if name.is_empty() || validate_endpoint(endpoint).is_err() {
+            continue;
+        }
         if !services
             .iter()
-            .any(|item: &PairingService| item.endpoint == *endpoint)
+            .any(|item: &PairingService| item.name == name && item.endpoint == endpoint)
         {
             services.push(PairingService {
-                name: (*name).to_owned(),
-                endpoint: (*endpoint).to_owned(),
+                name: name.to_owned(),
+                endpoint: endpoint.to_owned(),
             });
             if services.len() >= MAX_MDNS_SERVICES {
                 break;
@@ -455,18 +534,38 @@ fn parse_mdns_services(bytes: &[u8], service_type: &str) -> Vec<PairingService> 
 }
 
 fn parse_device(line: &str) -> Option<DeviceInfo> {
-    let mut fields = line.split_whitespace();
-    let serial = fields.next()?.to_owned();
-    let state = match fields.next()? {
+    let line = line.trim();
+    // Metadata is appended after the state; parse backwards so a space in
+    // the transport name (or a multiword no-permissions state) is not lost.
+    let metadata_start = line
+        .split_whitespace()
+        .find(|field| {
+            ["usb:", "product:", "model:", "device:", "transport_id:"]
+                .iter()
+                .any(|prefix| field.starts_with(prefix))
+        })
+        .and_then(|field| line.find(field))
+        .unwrap_or(line.len());
+    let prefix = line[..metadata_start].trim_end();
+    let (serial, state_text) = if let Some((serial, _)) = prefix.rsplit_once(" no permissions") {
+        (serial.trim_end(), "unauthorized")
+    } else {
+        let (serial, state) = prefix.rsplit_once(char::is_whitespace)?;
+        (serial.trim_end(), state)
+    };
+    if serial.is_empty() {
+        return None;
+    }
+    let state = match state_text {
         "device" => DeviceState::Device,
         "offline" => DeviceState::Offline,
-        "unauthorized" => DeviceState::Unauthorized,
+        "unauthorized" | "authorizing" => DeviceState::Unauthorized,
         _ => DeviceState::Unknown,
     };
     let mut product = None;
     let mut model = None;
     let mut transport_id = None;
-    for field in fields {
+    for field in line[metadata_start..].split_whitespace() {
         if let Some(value) = field.strip_prefix("product:") {
             product = Some(value.into());
         }
@@ -474,18 +573,54 @@ fn parse_device(line: &str) -> Option<DeviceInfo> {
             model = Some(value.into());
         }
         if let Some(value) = field.strip_prefix("transport_id:") {
-            transport_id = Some(value.into());
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                transport_id = Some(value.into());
+            }
         }
     }
-    let wireless = serial.contains(':');
     Some(DeviceInfo {
-        serial,
+        serial: serial.to_owned(),
+        device_id: String::new(),
+        aliases: vec![],
         state,
         product,
         model,
         transport_id,
-        wireless,
+        wireless: serial.contains(':') || mdns_instance(serial).is_some(),
     })
+}
+
+fn hardware_identity(bytes: &[u8], device: &DeviceInfo) -> Option<String> {
+    let serial = std::str::from_utf8(bytes).ok()?.trim();
+    if serial.len() < 4
+        || serial.len() > 128
+        || !serial
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        || [
+            "unknown",
+            "none",
+            "null",
+            "android",
+            "0123456789abcdef",
+            "1234567890",
+        ]
+        .iter()
+        .any(|v| serial.eq_ignore_ascii_case(v))
+        || serial.bytes().all(|c| c == b'0')
+    {
+        return None;
+    }
+    // Model/product guard against accidentally shared hardware serials.
+    // Never expose raw hardware identifiers in responses or logs.
+    let mut hash = Sha256::new();
+    hash.update(b"scrcpyforge-device-v1\0");
+    hash.update(serial.as_bytes());
+    for value in [device.product.as_deref(), device.model.as_deref()] {
+        hash.update(b"\0");
+        hash.update(value.unwrap_or("").as_bytes());
+    }
+    Some(format!("sf-{:x}", hash.finalize()))
 }
 
 #[cfg(test)]
@@ -498,6 +633,34 @@ mod tests {
             .unwrap();
         assert_eq!(item.model.as_deref(), Some("Pixel_8"));
         assert!(item.wireless);
+    }
+
+    #[test]
+    fn parses_mdns_transport_with_conflict_suffix() {
+        let d = parse_device(
+            "adb-phone (2)._adb-tls-connect._tcp device product:p model:m transport_id:7",
+        )
+        .unwrap();
+        assert_eq!(d.serial, "adb-phone (2)._adb-tls-connect._tcp");
+        assert_eq!(d.state, DeviceState::Device);
+        assert_eq!(d.transport_id.as_deref(), Some("7"));
+        assert!(d.wireless);
+        let services = parse_mdns_services(
+            b"adb-phone (2)\t_adb-tls-connect._tcp\t192.0.2.10:5555",
+            CONNECT_SERVICE,
+        );
+        assert_eq!(services[0].name, "adb-phone (2)");
+    }
+    #[test]
+    fn transport_selector_and_identity_are_safe_and_distinct() {
+        let d = parse_device("phone device product:p model:m transport_id:5").unwrap();
+        let t = AdbTarget::from_device(&d);
+        assert_eq!(t.selector(), ["-t", "5"]);
+        assert_ne!(
+            hardware_identity(b"PHONE-A", &d),
+            hardware_identity(b"PHONE-B", &d)
+        );
+        assert!(hardware_identity(b"unknown", &d).is_none());
     }
 
     #[test]
@@ -515,10 +678,10 @@ adb-connect _adb-tls-connect._tcp 192.168.1.2:39555\n";
     }
 
     #[test]
-    fn ignores_duplicate_mdns_endpoints() {
+    fn preserves_distinct_mdns_names_for_same_endpoint() {
         let output = b"one _adb-tls-connect._tcp [fe80::1]:4000\n\
 two _adb-tls-connect._tcp [fe80::1]:4000\n";
-        assert_eq!(parse_mdns_services(output, CONNECT_SERVICE).len(), 1);
+        assert_eq!(parse_mdns_services(output, CONNECT_SERVICE).len(), 2); // preserve both instance names for matching existing transports
     }
 
     #[test]

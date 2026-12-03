@@ -3,7 +3,7 @@
 [简体中文](README_CN.md) | English
 
 ScrcpyForge is a cross-platform Android automation runtime built on ADB,
-scrcpy 4.0, FFmpeg, and embedded Lua 5.4. A headless daemon owns every device
+scrcpy 5.0, FFmpeg, and embedded Lua 5.4. A headless daemon owns every device
 and media/control socket, while the desktop UI, CLI, browser UI, and other
 clients use one versioned local REST/WebSocket API.
 
@@ -12,8 +12,9 @@ clients use one versioned local REST/WebSocket API.
 - USB and wireless-ADB discovery, including pairing-code setup and
   paired-device mDNS discovery.
 - H.264, H.265, and AV1 scrcpy video sessions with latest-frame delivery.
-- Connected devices start sessions automatically; new sessions default to
-  five-second preview mode.
+- Linux VA-API decoding with software fallback; CPU frames remain available for vision and previews.
+- Ready devices retain their scrcpy session, with five-second previews by default.
+  Idle suspends decoding while preserving the server and forwarded transport.
 - Desktop, template-capture browser page, CLI, and headless API workflows.
 - Per-device Lua automation with native template matching and input control.
 - Independent script and preview performance profiles.
@@ -30,7 +31,7 @@ clients use one versioned local REST/WebSocket API.
 
 The exact FFmpeg/OpenCV package names vary by operating system and
 distribution. The scrcpy server is not committed to the repository; fetch the
-pinned official v4.0 artifact before starting a session.
+pinned official v5.0 artifact before starting a session.
 
 ## Quick start
 
@@ -50,19 +51,19 @@ cargo run -p forge-cli -- devices
 cargo run -p forge-desktop
 ```
 
-The daemon listens on `0.0.0.0:27180` by default so the built-in template
-capture page can be opened from another device on the same LAN. Open
-`http://<host-lan-ip>:27180/` in that device's browser. Set `SCRCPYFORGE_ADDR`
-to restrict the listener to a specific address. The bundled browser page is
-limited to template acquisition; use the desktop client, CLI, or API for other
-device and script controls.
+The daemon listens on `127.0.0.1:27180` by default. An explicitly configured
+LAN listener requires `SCRCPYFORGE_AUTH_TOKEN`; use authenticated clients and a
+TLS reverse proxy for remote deployments. The bundled browser page is limited
+to template acquisition. Device discovery groups verified transports by
+physical identity and preserves the active session's route.
 
 ## Typical workflow
 
 1. Start the daemon; it scans for connected devices automatically.
 2. For an unpaired device, choose **Wireless pairing** in the desktop client
    or use the API and enter Android's six-digit pairing code.
-3. The daemon automatically starts a scrcpy session for every connected device.
+3. The daemon starts and retains a scrcpy session for each ready device. Idle
+   suspends decoding; previews and scripts resume the same server and transport.
 4. Preview defaults to one frame every five seconds; choose another preview or
    performance profile only when needed.
 5. Run a named Lua script or submit Lua source through the API.
@@ -92,14 +93,19 @@ automation.
 The daemon is the only owner of ADB and scrcpy sockets. Clients can restart or
 coexist without terminating active device sessions.
 
+Wireless scans skip already connected transports. Healthy sessions stay alive
+while idle, with decoding suspended. Startup compares the remote server SHA-256
+and uploads only a missing or different artifact. Only a fresh upload enables
+scrcpy startup screen power-on; recovery using an existing server is passive.
+
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SCRCPYFORGE_ADDR` | `0.0.0.0:27180` | Daemon listen address; also used by the CLI. |
+| `SCRCPYFORGE_ADDR` | `127.0.0.1:27180` | Daemon listen address; also used by the CLI. |
 | `SCRCPYFORGE_API` | `http://127.0.0.1:27180/api/v1` | Desktop launch helper API URL. |
 | `SCRCPYFORGE_ADB` | `adb` | ADB executable path or command name. |
-| `SCRCPYFORGE_SERVER_JAR` | auto-discovered | scrcpy server v4.0 artifact. |
+| `SCRCPYFORGE_SERVER_JAR` | auto-discovered | scrcpy server v5.0 artifact. |
 | `SCRCPYFORGE_DATA_DIR` | platform user-data directory | Root for mutable runtime data. |
 | `SCRCPYFORGE_SCRIPTS_DIR` | `<data>/scripts` | Named Lua script packages. |
 | `SCRCPYFORGE_TEMPLATES_DIR` | `<data>/templates` | Saved image regions/templates. |
@@ -107,13 +113,16 @@ coexist without terminating active device sessions.
 | `SCRCPYFORGE_MDNS_TIMEOUT_MS` | `2000` | One mDNS discovery wait, clamped to 500–4000 ms. |
 | `SCRCPYFORGE_CV_THREADS` | host-dependent, max `4` by default | OpenCV matching thread budget. |
 | `SCRCPYFORGE_DECODE_THREADS` | host parallelism capped at `2` | FFmpeg decoder thread count per session. |
+| `SCRCPYFORGE_CAPTURE_PROFILE` | `auto` | Default capture settings for automatic/new sessions: `eco` (720/15 FPS/2 Mbps), `balanced` (960/30 FPS/4 Mbps), or `realtime` (1280/60 FPS/8 Mbps). Explicit API capture settings take precedence. |
 | `SCRCPYFORGE_DECODE_THREAD_TYPE` | `slice` | FFmpeg threading mode (`slice`, `frame`, or `none`). |
+| `SCRCPYFORGE_HWDEC` | `auto` | On Linux, try VA-API and fall back to software. Accepts `auto`, `vaapi`, or `disabled`. |
+| `SCRCPYFORGE_VAAPI_DEVICE` | FFmpeg auto-detection | Optional DRM render-node path for VA-API. |
 | `SCRCPYFORGE_AUTH_TOKEN` | unset | Optional; when set, protects all non-public API routes with a Bearer token (at least 16 bytes). |
 | `SCRCPYFORGE_FONT` | platform CJK font discovery | Optional UI font file. |
 | `RUST_LOG` | daemon info logs | Standard tracing filter. |
 
 Portable bundles may place `scripts/`, `templates/`, and
-`resources/scrcpy-server-v4.0.jar` beside the executable. The repository
+`resources/scrcpy-server-v5.0.jar` beside the executable. The repository
 ignores user scripts and their image assets except for the portable API example.
 
 ## Automation and performance

@@ -27,12 +27,12 @@ long-press duration to 60 seconds, tap randomization radius to 4096 pixels,
 and multi-touch to 10 pointers. Named script directories are limited to 128
 bytes and template paths to 1024 bytes.
 
-The default listener is `0.0.0.0:27180` for LAN template acquisition. Without a
-token, a browser `Origin` that does not match the request host is rejected, but
-direct LAN clients can still call the API. Set `SCRCPYFORGE_AUTH_TOKEN` to a
-random value of at least 16 bytes to require `Authorization: Bearer <token>` on
-every non-public route. The health and root UI routes remain public; there is no
-wildcard CORS policy.
+The default listener is `127.0.0.1:27180`. An explicit non-loopback
+listener requires `SCRCPYFORGE_AUTH_TOKEN` (at least 16 ASCII graphic bytes).
+Protect remote deployments with TLS, normally through a reverse proxy. Every
+non-public route, including WebSocket upgrades, requires the bearer token when
+configured. Local tokenless requests require a loopback Host and matching
+browser Origin. Health and the root UI remain public.
 
 ## Service
 
@@ -96,6 +96,8 @@ seconds.
 [
   {
     "serial":"DEVICE_SERIAL",
+    "device_id":"sf-OPAQUE_PHYSICAL_ID",
+    "aliases":[],
     "state":"device",
     "product":"product_name",
     "model":"model_name",
@@ -106,7 +108,12 @@ seconds.
 ```
 
 `state` is `device`, `offline`, `unauthorized`, or `unknown`. Optional ADB
-metadata fields may be `null`.
+metadata fields may be `null`. Verified ADB transports for the same physical
+phone are grouped into one `device_id`; `serial` is its current selected
+transport and `aliases` lists other known connection names/endpoints. Device
+and session routes accept the stable ID or an unambiguous current transport
+name. An active session retains its route while it remains online. Identity
+probes are cached by transport; unrelated same-model phones are not merged.
 
 ### `POST /devices/scan`
 
@@ -116,7 +123,8 @@ appropriate, and returns the new device array.
 ### `POST /devices/connect`
 
 Connects a reachable wireless ADB endpoint, rescans, and returns the device
-array.
+array only after ADB confirms the requested endpoint is online. An already
+connected mDNS alias does not need a second IP transport.
 
 ```json
 {"endpoint":"192.168.1.10:5555"}
@@ -146,8 +154,12 @@ dialog. The code must contain exactly six digits. The daemon sends it to
 
 After pairing, the daemon waits for ADB's automatic connection. If necessary,
 it discovers the separate `_adb-tls-connect._tcp` endpoint for the same host,
-connects it, and returns the refreshed device array. Pairing and connection
-ports are not interchangeable.
+connects it, and returns the refreshed device array. The response header
+`X-ScrcpyForge-Connected` distinguishes completed pairing from a verified
+online connection; clients should request the separate connection address if
+it is false. Pairing and connection ports are not interchangeable. The state
+response includes recent script terminal/error records and a script catalogue
+availability flag; session IDs also scope frame validators across reconnects.
 
 ### `GET /devices/{serial}/screenshot`
 

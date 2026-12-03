@@ -71,7 +71,7 @@ pub fn screen_power(mode: u8) -> [u8; 2] {
 mod tests {
     use super::*;
     #[test]
-    fn wire_lengths_match_v4() {
+    fn wire_lengths_match_v5() {
         assert_eq!(keycode(4, 0, 0).len(), 14);
         assert_eq!(touch(TouchAction::Down, 1, 2, 1080, 2400).len(), 32);
         assert_eq!(text("中").len(), 8);

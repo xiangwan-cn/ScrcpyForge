@@ -19,15 +19,16 @@ use tokio::{
 };
 
 use crate::{
-    adb::Adb,
+    adb::{Adb, AdbTarget},
     protocol::{
         control,
         stream::{Codec, PacketReader, StreamPacket},
     },
     video::{FfmpegDecoder, VideoFrame},
+    DeviceInfo,
 };
 
-const REMOTE_SERVER: &str = "/data/local/tmp/scrcpy-server-v4.0.jar";
+const REMOTE_SERVER: &str = "/data/local/tmp/scrcpy-server-v5.0.jar";
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -57,6 +58,33 @@ impl Default for SessionOptions {
 }
 
 impl SessionOptions {
+    /// Capture defaults for automatic sessions and API requests without
+    /// explicit capture overrides. Runtime tuning stays outside the source.
+    pub fn from_env() -> Result<Self> {
+        let profile = match std::env::var("SCRCPYFORGE_CAPTURE_PROFILE") {
+            Ok(value) => match value.as_str() {
+                "auto" => PerformanceProfile::Auto,
+                "eco" => PerformanceProfile::Eco,
+                "balanced" => PerformanceProfile::Balanced,
+                "realtime" => PerformanceProfile::Realtime,
+                _ => bail!("SCRCPYFORGE_CAPTURE_PROFILE must be auto, eco, balanced or realtime"),
+            },
+            Err(std::env::VarError::NotPresent) => PerformanceProfile::Auto,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self::with_capture_profile(profile))
+    }
+
+    pub fn with_capture_profile(profile: PerformanceProfile) -> Self {
+        let mut options = Self::default();
+        if let Some((max_size, max_fps, bit_rate)) = profile.capture_defaults() {
+            options.max_size = max_size;
+            options.max_fps = max_fps;
+            options.bit_rate = bit_rate;
+        }
+        options
+    }
+
     pub fn validate(&self) -> Result<()> {
         let jar = std::fs::symlink_metadata(&self.server_jar).with_context(|| {
             format!(
@@ -91,23 +119,23 @@ fn default_server_jar() -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("resources/scrcpy-server-v4.0.jar"));
-            candidates.push(dir.join("../share/scrcpyforge/scrcpy-server-v4.0.jar"));
+            candidates.push(dir.join("resources/scrcpy-server-v5.0.jar"));
+            candidates.push(dir.join("../share/scrcpyforge/scrcpy-server-v5.0.jar"));
             if let Some(root) = dir.parent().and_then(|path| path.parent()) {
-                candidates.push(root.join("third_party/scrcpy-server-v4.0.jar"));
-                candidates.push(root.join("scrcpyforge-rs/third_party/scrcpy-server-v4.0.jar"));
+                candidates.push(root.join("third_party/scrcpy-server-v5.0.jar"));
+                candidates.push(root.join("scrcpyforge-rs/third_party/scrcpy-server-v5.0.jar"));
             }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("scrcpyforge-rs/third_party/scrcpy-server-v4.0.jar"));
-        candidates.push(cwd.join("third_party/scrcpy-server-v4.0.jar"));
+        candidates.push(cwd.join("scrcpyforge-rs/third_party/scrcpy-server-v5.0.jar"));
+        candidates.push(cwd.join("third_party/scrcpy-server-v5.0.jar"));
     }
     candidates
         .iter()
         .find(|path| path.is_file())
         .cloned()
-        .unwrap_or_else(|| PathBuf::from("scrcpy-server-v4.0.jar"))
+        .unwrap_or_else(|| PathBuf::from("scrcpy-server-v5.0.jar"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,7 +178,7 @@ pub enum SessionActivityState {
 }
 
 const IDLE_GRACE: Duration = Duration::from_secs(10);
-const DEEP_IDLE: Duration = Duration::from_secs(60);
+const SNAPSHOT_IDLE_GRACE: Duration = Duration::from_secs(1);
 const MAX_SWIPE_DURATION_MS: u64 = 60_000;
 const MAX_SWIPE_STEPS: u64 = 240;
 const MAX_MULTI_TOUCH: usize = 10;
@@ -219,8 +247,6 @@ pub struct FrameHub {
     script_demand: std::sync::atomic::AtomicBool,
     demand_epoch: AtomicU64,
     demand_notify: Arc<tokio::sync::Notify>,
-    deep_idle_requested: std::sync::atomic::AtomicBool,
-    idle_shutdown_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     activity: std::sync::Mutex<ActivityState>,
     last_publish_us: AtomicU64,
     input_batches: AtomicU64,
@@ -262,6 +288,7 @@ struct ScriptSlot {
 struct ActivityState {
     state: SessionActivityState,
     idle_since: Option<Instant>,
+    idle_grace: Duration,
 }
 #[derive(Default)]
 struct MetricWindow {
@@ -309,11 +336,10 @@ impl FrameHub {
             script_demand: std::sync::atomic::AtomicBool::new(false),
             demand_epoch: AtomicU64::new(0),
             demand_notify: Arc::new(tokio::sync::Notify::new()),
-            deep_idle_requested: std::sync::atomic::AtomicBool::new(false),
-            idle_shutdown_hook: std::sync::Mutex::new(None),
             activity: std::sync::Mutex::new(ActivityState {
                 state: SessionActivityState::Suspended,
                 idle_since: Some(Instant::now()),
+                idle_grace: IDLE_GRACE,
             }),
             last_publish_us: AtomicU64::new(0),
             input_batches: AtomicU64::new(0),
@@ -362,7 +388,6 @@ impl FrameHub {
         self.preview_leases() > 0 && *self.mode.lock().unwrap() != PreviewMode::Off
     }
     fn mark_active(&self) {
-        self.deep_idle_requested.store(false, Ordering::Release);
         let mut activity = self.activity.lock().unwrap();
         if activity.state == SessionActivityState::Suspended {
             self.demand_epoch.fetch_add(1, Ordering::AcqRel);
@@ -402,9 +427,12 @@ impl FrameHub {
                 Err(next) => current = next,
             }
         }
-        self.refresh_activity();
+        self.refresh_activity_with_grace(SNAPSHOT_IDLE_GRACE);
     }
     fn refresh_activity(&self) {
+        self.refresh_activity_with_grace(IDLE_GRACE);
+    }
+    fn refresh_activity_with_grace(&self, idle_grace: Duration) {
         let now = Instant::now();
         let mut activity = self.activity.lock().unwrap();
         // Re-read demand after taking the activity lock. Computing it before
@@ -415,7 +443,8 @@ impl FrameHub {
             if activity.state != SessionActivityState::Active {
                 self.demand_epoch.fetch_add(1, Ordering::AcqRel);
                 if activity.state == SessionActivityState::Suspended {
-                    self.latest.send_replace(None);
+                    // A preview/snapshot can show the latest available image
+                    // while the decoder resumes, even when the screen is static.
                     self.demand_notify.notify_one();
                 }
             }
@@ -427,10 +456,11 @@ impl FrameHub {
             SessionActivityState::Active => {
                 activity.state = SessionActivityState::IdleGrace;
                 activity.idle_since = Some(now);
+                activity.idle_grace = idle_grace;
             }
             SessionActivityState::IdleGrace => {
                 let idle_since = activity.idle_since.get_or_insert(now);
-                let expired = idle_since.elapsed() >= IDLE_GRACE;
+                let expired = idle_since.elapsed() >= activity.idle_grace;
                 if expired {
                     activity.state = SessionActivityState::Suspended;
                     self.demand_epoch.fetch_add(1, Ordering::AcqRel);
@@ -450,25 +480,9 @@ impl FrameHub {
             .idle_since
             .map(|since| since.elapsed().as_millis().min(u64::MAX as u128) as u64)
             .unwrap_or(0);
-        let should_shutdown = activity.state == SessionActivityState::Suspended
-            && activity
-                .idle_since
-                .is_some_and(|since| since.elapsed() >= DEEP_IDLE)
-            && !self.deep_idle_requested.swap(true, Ordering::AcqRel);
-        let hook = if should_shutdown {
-            self.idle_shutdown_hook.lock().unwrap().clone()
-        } else {
-            None
-        };
-        let state = activity.state;
-        drop(activity);
-        if let Some(hook) = hook {
-            hook();
-        }
-        (state, idle_for_ms)
-    }
-    pub fn set_idle_shutdown_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
-        *self.idle_shutdown_hook.lock().unwrap() = Some(hook);
+        // Idle suspends decoding, while the server and transport stay alive.
+        // A preview/script can resume without another push or startup wake.
+        (activity.state, idle_for_ms)
     }
     /// Whether the decoder should retain and distribute decoded frames. During
     /// IdleGrace the decoder stays warm for quick reconnects; only Suspended
@@ -889,6 +903,10 @@ fn prune(queue: &mut VecDeque<Instant>, cutoff: Instant) {
 
 pub struct ScrcpySession {
     pub serial: String,
+    pub device_id: String,
+    pub aliases: Vec<String>,
+    pub id: uuid::Uuid,
+    pub target: AdbTarget,
     pub device_name: String,
     pub codec: Codec,
     pub size: Arc<RwLock<(u32, u32)>>,
@@ -917,23 +935,28 @@ enum DecoderPacket {
 }
 
 type ResumeKeyframeStore = Arc<std::sync::Mutex<Option<(Arc<Vec<u8>>, i64)>>>;
+// Retain the bounded anchor across repeated idle/resume cycles. A new stream
+// session header still invalidates it in the packet reader below.
+fn cached_resume_keyframe(store: &ResumeKeyframeStore) -> Option<(Arc<Vec<u8>>, i64)> {
+    store.lock().unwrap().clone()
+}
 
 /// Owns resources acquired during session startup until the session has been
 /// fully constructed. Every fallible startup stage can therefore be rolled
 /// back without leaking an adb forward or a server process.
 struct SessionStartupGuard {
     adb: Adb,
-    serial: String,
+    target: AdbTarget,
     ports: Vec<u16>,
     server: Option<Child>,
     committed: bool,
 }
 
 impl SessionStartupGuard {
-    fn new(adb: Adb, serial: String) -> Self {
+    fn new(adb: Adb, target: AdbTarget) -> Self {
         Self {
             adb,
-            serial,
+            target,
             ports: Vec::with_capacity(2),
             server: None,
             committed: false,
@@ -956,7 +979,7 @@ impl SessionStartupGuard {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 self.adb
-                    .output(&["-s", &self.serial, "forward", "--remove", &port_arg]),
+                    .output_for(&self.target, &["forward", "--remove", &port_arg]),
             )
             .await;
         }
@@ -976,11 +999,11 @@ impl Drop for SessionStartupGuard {
             if let Some(mut server) = self.server.take() {
                 let _ = server.start_kill();
             }
-            tracing::error!(serial = %self.serial, "session startup rollback could not schedule forward cleanup");
+            tracing::error!(serial = %self.target.serial, "session startup rollback could not schedule forward cleanup");
             return;
         };
         let adb = self.adb.clone();
-        let serial = self.serial.clone();
+        let target = self.target.clone();
         let ports = std::mem::take(&mut self.ports);
         let mut server = self.server.take();
         runtime.spawn(async move {
@@ -992,95 +1015,103 @@ impl Drop for SessionStartupGuard {
                 let port_arg = format!("tcp:{port}");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(3),
-                    adb.output(&["-s", &serial, "forward", "--remove", &port_arg]),
+                    adb.output_for(&target, &["forward", "--remove", &port_arg]),
                 )
                 .await;
             }
-            tracing::debug!(%serial, "cancelled session startup rolled back");
+            tracing::debug!(serial = %target.serial, "cancelled session startup rolled back");
         });
     }
 }
 
 impl ScrcpySession {
     pub async fn connect(serial: String, options: SessionOptions) -> Result<Self> {
+        Self::connect_target(
+            AdbTarget::serial(serial.clone()),
+            serial,
+            Vec::new(),
+            options,
+        )
+        .await
+    }
+    pub async fn connect_device(device: DeviceInfo, options: SessionOptions) -> Result<Self> {
+        Self::connect_target(
+            AdbTarget::from_device(&device),
+            device.key().to_owned(),
+            device.aliases,
+            options,
+        )
+        .await
+    }
+    async fn connect_target(
+        target: AdbTarget,
+        device_id: String,
+        aliases: Vec<String>,
+        options: SessionOptions,
+    ) -> Result<Self> {
         let adb = Adb::default();
+        let deadline = Instant::now() + Duration::from_secs(25);
         let mut last_error = None;
         for attempt in 0..3 {
-            let mut guard = SessionStartupGuard::new(adb.clone(), serial.clone());
-            match Self::connect_inner(&serial, &options, &adb, &mut guard).await {
-                Ok(session) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let mut guard = SessionStartupGuard::new(adb.clone(), target.clone());
+            let result = tokio::time::timeout(
+                remaining,
+                Self::connect_inner(&target, &device_id, &aliases, &options, &adb, &mut guard),
+            )
+            .await;
+            match result {
+                Ok(Ok(session)) => {
                     guard.commit();
                     return Ok(session);
                 }
-                Err(error) => {
+                result => {
                     guard.rollback().await;
-                    last_error = Some(error);
+                    last_error = Some(match result {
+                        Ok(Err(error)) => error,
+                        Err(_) => anyhow::anyhow!("scrcpy session startup timed out"),
+                        _ => unreachable!(),
+                    });
                     if attempt < 2 {
                         tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
                     }
                 }
             }
         }
-        Err(last_error.expect("session startup attempts always produce an error"))
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("scrcpy session startup timed out")))
     }
 
     async fn connect_inner(
-        serial: &str,
+        target: &AdbTarget,
+        device_id: &str,
+        aliases: &[String],
         options: &SessionOptions,
         adb: &Adb,
         guard: &mut SessionStartupGuard,
     ) -> Result<Self> {
+        let serial = target.serial.as_str();
         options.validate()?;
         if !options.server_jar.exists() {
             bail!(
-                "scrcpy-server v4.0 not found at {}",
+                "scrcpy-server v5.0 not found at {}",
                 options.server_jar.display()
             )
         }
-        let jar = options.server_jar.to_string_lossy();
-        adb.output(["-s", serial, "push", &jar, REMOTE_SERVER].as_slice())
-            .await?;
+        let pushed = ensure_server_jar(adb, target, &options.server_jar).await?;
         let scid: u32 = rand::rng().random_range(1..=0x7fff_ffff);
         let scid_hex = format!("{scid:08x}");
         let [video_port, control_port] = free_port_pair()?;
         let socket = format!("localabstract:scrcpy_{scid_hex}");
         for port in [video_port, control_port] {
             let local = format!("tcp:{port}");
-            adb.output(["-s", serial, "forward", &local, &socket].as_slice())
+            adb.output_for(target, &["forward", &local, &socket])
                 .await?;
             guard.track_port(port);
         }
-        let codec_name = match options.codec {
-            Codec::H264 => "h264",
-            Codec::H265 => "h265",
-            Codec::Av1 => "av1",
-        };
-        let mut args = vec![
-            "-s".to_string(),
-            serial.to_owned(),
-            "shell".into(),
-            format!("CLASSPATH={REMOTE_SERVER}"),
-            "app_process".into(),
-            "/".into(),
-            "com.genymobile.scrcpy.Server".into(),
-            "4.0".into(),
-            format!("scid={scid_hex}"),
-            "video=true".into(),
-            "audio=false".into(),
-            "control=true".into(),
-            "tunnel_forward=true".into(),
-            "send_frame_meta=true".into(),
-            "send_dummy_byte=true".into(),
-            "cleanup=false".into(),
-            format!("max_size={}", options.max_size),
-            format!("video_codec={codec_name}"),
-            format!("video_bit_rate={}", options.bit_rate),
-            format!("max_fps={}", options.max_fps),
-            format!("stay_awake={}", options.stay_awake),
-        ];
-        if let Some(encoder) = options.encoder.as_deref() {
-            args.push(format!("video_encoder={encoder}"));
-        }
+        let args = server_arguments(target, &scid_hex, options, pushed);
         let mut server =
             Command::new(std::env::var("SCRCPYFORGE_ADB").unwrap_or_else(|_| "adb".into()))
                 .args(args)
@@ -1261,7 +1292,7 @@ impl ScrcpySession {
                 let wants_video = resume_frames.video_demand();
                 let was_demanded = resume_demand.swap(wants_video, Ordering::AcqRel);
                 if wants_video && !was_demanded {
-                    let anchor = resume_anchor_for_watcher.lock().unwrap().take();
+                    let anchor = cached_resume_keyframe(&resume_anchor_for_watcher);
                     if let Some((data, pts_us)) = anchor {
                         if resume_sender
                             .send(DecoderPacket::Media {
@@ -1324,7 +1355,6 @@ impl ScrcpySession {
                             // decoder from the most recent complete keyframe
                             // captured while the session was suspended.
                             if let Some((data, pts_us)) = reader.take_last_keyframe() {
-                                resume_anchor_for_reader.lock().unwrap().take();
                                 if packet_tx
                                     .send(DecoderPacket::Media {
                                         data,
@@ -1410,6 +1440,10 @@ impl ScrcpySession {
         let server = Arc::new(Mutex::new(Some(server)));
         let session = Self {
             serial: serial.to_owned(),
+            device_id: device_id.to_owned(),
+            aliases: aliases.to_vec(),
+            target: target.clone(),
+            id: uuid::Uuid::new_v4(),
             device_name,
             codec: actual_codec,
             size,
@@ -1420,32 +1454,7 @@ impl ScrcpySession {
             alive,
             cleanup_started,
         };
-        session.install_idle_shutdown_hook();
         Ok(session)
-    }
-
-    fn install_idle_shutdown_hook(&self) {
-        let alive = self.alive.clone();
-        let input = self.input.clone();
-        let server = self.server.clone();
-        let cleanup_started = self.cleanup_started.clone();
-        let serial = self.serial.clone();
-        let ports = self.forward_ports;
-        let runtime = tokio::runtime::Handle::current();
-        self.frames.set_idle_shutdown_hook(Arc::new(move || {
-            if !alive.swap(false, Ordering::AcqRel) || cleanup_started.swap(true, Ordering::AcqRel)
-            {
-                return;
-            }
-            let input = input.clone();
-            let server = server.clone();
-            let serial = serial.clone();
-            runtime.spawn(async move {
-                input.lock().await.take();
-                let child = server.lock().await.take();
-                cleanup_process_and_forwards(serial, ports, child).await;
-            });
-        }));
     }
 
     async fn send_input(&self, messages: Vec<(Vec<u8>, Duration)>) -> Result<()> {
@@ -1650,12 +1659,16 @@ impl ScrcpySession {
             return Ok(());
         }
         let child = self.server.lock().await.take();
-        cleanup_process_and_forwards(self.serial.clone(), self.forward_ports, child).await;
+        cleanup_process_and_forwards(self.target.clone(), self.forward_ports, child).await;
         Ok(())
     }
 }
 
-async fn cleanup_process_and_forwards(serial: String, ports: [u16; 2], mut server: Option<Child>) {
+async fn cleanup_process_and_forwards(
+    target: AdbTarget,
+    ports: [u16; 2],
+    mut server: Option<Child>,
+) {
     if let Some(mut child) = server.take() {
         let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1665,7 +1678,7 @@ async fn cleanup_process_and_forwards(serial: String, ports: [u16; 2], mut serve
         let port_arg = format!("tcp:{port}");
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            adb.output(&["-s", &serial, "forward", "--remove", &port_arg]),
+            adb.output_for(&target, &["forward", "--remove", &port_arg]),
         )
         .await;
     }
@@ -1836,9 +1849,9 @@ impl Drop for ScrcpySession {
             .try_lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        let serial = self.serial.clone();
+        let target = self.target.clone();
         let ports = self.forward_ports;
-        let cleanup = async move { cleanup_process_and_forwards(serial, ports, child).await };
+        let cleanup = async move { cleanup_process_and_forwards(target, ports, child).await };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(cleanup);
         } else {
@@ -1859,9 +1872,185 @@ impl Drop for ScrcpySession {
     }
 }
 
+async fn ensure_server_jar(adb: &Adb, target: &AdbTarget, path: &std::path::Path) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let local = path.to_owned();
+    let expected = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(local)?;
+        Ok::<_, std::io::Error>(format!("{:x}", Sha256::digest(bytes)))
+    })
+    .await??;
+    let remote = adb
+        .output_for(target, &["shell", "sha256sum", REMOTE_SERVER])
+        .await;
+    if remote
+        .as_ref()
+        .is_ok_and(|bytes| remote_server_matches(bytes, &expected))
+    {
+        return Ok(false);
+    }
+    let jar = path.to_string_lossy().into_owned();
+    adb.output_for(target, &["push", &jar, REMOTE_SERVER])
+        .await?;
+    let remote = adb
+        .output_for(target, &["shell", "sha256sum", REMOTE_SERVER])
+        .await?;
+    anyhow::ensure!(
+        remote_server_matches(&remote, &expected),
+        "uploaded scrcpy server checksum mismatch"
+    );
+    Ok(true)
+}
+
+fn remote_server_matches(output: &[u8], expected: &str) -> bool {
+    std::str::from_utf8(output)
+        .ok()
+        .and_then(|s| s.split_whitespace().next())
+        .is_some_and(|hash| hash.len() == 64 && hash.eq_ignore_ascii_case(expected))
+}
+
+fn server_arguments(
+    target: &AdbTarget,
+    scid_hex: &str,
+    options: &SessionOptions,
+    power_on: bool,
+) -> Vec<String> {
+    let codec_name = match options.codec {
+        Codec::H264 => "h264",
+        Codec::H265 => "h265",
+        Codec::Av1 => "av1",
+    };
+    let mut args = target
+        .selector()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    args.extend([
+        "shell".into(),
+        format!("CLASSPATH={REMOTE_SERVER}"),
+        "app_process".into(),
+        "/".into(),
+        "com.genymobile.scrcpy.Server".into(),
+        "5.0".into(),
+        format!("scid={scid_hex}"),
+        "video=true".into(),
+        "audio=false".into(),
+        "control=true".into(),
+        // Only a fresh server upload may wake the phone; reconnects stay passive.
+        format!("power_on={power_on}"),
+        "tunnel_forward=true".into(),
+        "send_frame_meta=true".into(),
+        "send_dummy_byte=true".into(),
+        "cleanup=false".into(),
+        format!("max_size={}", options.max_size),
+        format!("video_codec={codec_name}"),
+        format!("video_bit_rate={}", options.bit_rate),
+        format!("max_fps={}", options.max_fps),
+        format!("stay_awake={}", options.stay_awake),
+    ]);
+    if let Some(encoder) = options.encoder.as_deref() {
+        args.push(format!("video_encoder={encoder}"));
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovering_a_session_does_not_power_on_the_screen() {
+        let args = server_arguments(
+            &AdbTarget::serial("phone"),
+            "00000001",
+            &SessionOptions::default(),
+            false,
+        );
+        assert!(args.iter().any(|arg| arg == "power_on=false"));
+        assert!(args.iter().any(|arg| arg == "stay_awake=false"));
+        assert!(!args.iter().any(|arg| arg == "power_on=true"));
+    }
+
+    #[test]
+    fn first_server_upload_may_power_on_the_screen() {
+        let args = server_arguments(
+            &AdbTarget::serial("phone"),
+            "00000001",
+            &SessionOptions::default(),
+            true,
+        );
+        assert!(args.iter().any(|arg| arg == "power_on=true"));
+        assert!(args.iter().any(|arg| arg == "stay_awake=false"));
+    }
+
+    #[test]
+    fn an_identical_remote_server_is_reused() {
+        let expected = "a".repeat(64);
+        assert!(remote_server_matches(
+            format!("{expected}  /data/local/tmp/server.jar\n").as_bytes(),
+            &expected
+        ));
+        assert!(!remote_server_matches(
+            format!("{}  /data/local/tmp/server.jar", "b".repeat(64)).as_bytes(),
+            &expected
+        ));
+        assert!(!remote_server_matches(b"", &expected));
+    }
+
+    #[test]
+    fn long_idle_suspends_decoding_but_keeps_the_session_available() {
+        let hub = Arc::new(FrameHub::new());
+        {
+            let mut activity = hub.activity.lock().unwrap();
+            activity.state = SessionActivityState::Suspended;
+            activity.idle_since = Some(Instant::now() - Duration::from_secs(120));
+        }
+        assert_eq!(hub.activity().0, SessionActivityState::Suspended);
+        assert!(!hub.video_demand());
+        let _lease = hub.acquire_frame_request();
+        assert_eq!(hub.activity().0, SessionActivityState::Active);
+        assert!(hub.video_demand());
+    }
+
+    #[test]
+    fn repeated_resume_keeps_the_keyframe_anchor() {
+        let store: ResumeKeyframeStore =
+            Arc::new(std::sync::Mutex::new(Some((Arc::new(vec![1, 2, 3]), 7))));
+        assert_eq!(cached_resume_keyframe(&store).unwrap().1, 7);
+        assert_eq!(cached_resume_keyframe(&store).unwrap().1, 7);
+        assert!(store.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn snapshot_request_preserves_last_available_image_after_idle() {
+        let hub = Arc::new(FrameHub::new());
+        hub.publish(Arc::new(
+            VideoFrame::new_i420(2, 2, vec![128; 6], 0).with_sequence(7),
+        ));
+        hub.activity.lock().unwrap().state = SessionActivityState::Suspended;
+        let _lease = hub.acquire_frame_request();
+        assert_eq!(hub.latest().borrow().as_ref().map(|f| f.frame_seq), Some(7));
+    }
+
+    #[test]
+    fn capture_profiles_apply_to_new_sessions() {
+        let eco = SessionOptions::with_capture_profile(PerformanceProfile::Eco);
+        assert_eq!(
+            (eco.max_size, eco.max_fps, eco.bit_rate),
+            (720, 15, 2_000_000)
+        );
+        let balanced = SessionOptions::with_capture_profile(PerformanceProfile::Balanced);
+        assert_eq!(
+            (balanced.max_size, balanced.max_fps, balanced.bit_rate),
+            (960, 30, 4_000_000)
+        );
+        let auto = SessionOptions::with_capture_profile(PerformanceProfile::Auto);
+        assert_eq!(
+            (auto.max_size, auto.max_fps, auto.bit_rate),
+            (1280, 60, 8_000_000)
+        );
+        assert!(!eco.stay_awake);
+    }
 
     #[test]
     fn latest_frame_is_injected_and_stale_generation_is_ignored() {
@@ -1922,6 +2111,24 @@ mod tests {
         assert_eq!(hub.activity().0, SessionActivityState::Suspended);
         assert!(!hub.video_demand());
         drop(lease);
+    }
+
+    #[test]
+    fn periodic_snapshot_releases_decoder_before_next_five_second_tick() {
+        let hub = Arc::new(FrameHub::new());
+        let request = hub.acquire_frame_request();
+        drop(request);
+        {
+            let mut activity = hub.activity.lock().unwrap();
+            assert_eq!(activity.idle_grace, SNAPSHOT_IDLE_GRACE);
+            activity.idle_since = Some(Instant::now() - Duration::from_secs(2));
+        }
+        assert_eq!(hub.activity().0, SessionActivityState::Suspended);
+        let stream = hub.acquire_preview();
+        drop(hub.acquire_frame_request());
+        assert_eq!(hub.activity().0, SessionActivityState::Active);
+        drop(stream);
+        assert_eq!(hub.activity.lock().unwrap().idle_grace, IDLE_GRACE);
     }
 
     #[tokio::test]

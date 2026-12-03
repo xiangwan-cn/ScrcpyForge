@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.md)
 
-ScrcpyForge 是基于 ADB、scrcpy 4.0、FFmpeg 和内嵌 Lua 5.4 构建的跨平台
+ScrcpyForge 是基于 ADB、scrcpy 5.0、FFmpeg 和内嵌 Lua 5.4 构建的跨平台
 Android 自动化运行时。无界面后端统一持有设备及媒体/控制连接，桌面端、命令行、
 浏览器界面和其他客户端均通过同一套有版本的本地 REST/WebSocket API 工作。
 
@@ -10,7 +10,9 @@ Android 自动化运行时。无界面后端统一持有设备及媒体/控制�
 
 - 发现 USB 和无线 ADB 设备，包括配对码无线配对和通过 mDNS 连接已配对设备。
 - 使用 H.264、H.265 或 AV1 建立 scrcpy 视频会话，并始终提供最新画面。
-- 设备连接后自动启动会话，新会话默认使用五秒一图预览。
+- 设备上线后自动建立并保持 scrcpy 会话，新会话默认使用五秒一图预览。
+- 无线扫描跳过已在线的连接；闲置仅暂停解码，保留 server 与转发。
+- 启动时校验手机已有 server 的 SHA-256，相同文件不再推送；仅首次推送允许亮屏。
 - 支持桌面端、模板获取浏览器页面、命令行和纯 API 使用方式。
 - 为每台设备独立运行 Lua 自动化，提供原生模板匹配和输入控制。
 - 脚本性能档位与预览性能档位相互独立。
@@ -26,7 +28,7 @@ Android 自动化运行时。无界面后端统一持有设备及媒体/控制�
 - 已开启 USB 调试或无线调试的 Android 设备。
 
 不同操作系统和发行版的 FFmpeg/OpenCV 软件包名称不同。仓库不提交 scrcpy
-server；启动会话前需下载并校验固定版本的官方 v4.0 文件。
+server；启动会话前需下载并校验固定版本的官方 v5.0 文件。
 
 ## 快速开始
 
@@ -46,17 +48,17 @@ cargo run -p forge-cli -- devices
 cargo run -p forge-desktop
 ```
 
-后端默认监听 `0.0.0.0:27180`，内置模板获取页面可从同一局域网的其他设备访问。
-在浏览器打开 `http://<后端设备局域网IP>:27180/`；也可以通过
-`SCRCPYFORGE_ADDR` 限制监听地址。内置浏览器页面只保留模板获取功能，其他设备和脚本
-控制请使用桌面端、命令行或 API。
+后端默认监听 `127.0.0.1:27180`。显式开放局域网监听时必须设置
+`SCRCPYFORGE_AUTH_TOKEN`，远程使用建议通过 TLS 反向代理和已认证的客户端。
+内置浏览器页面用于本地模板获取。设备发现会按已验证的物理身份合并连接，保留正在运行的会话所使用的连接。
 
 ## 典型流程
 
 1. 启动后端；后端会自动扫描已连接设备。
 2. 如设备尚未配对，在桌面端选择“无线配对”，或通过 API 输入 Android 显示的六位
    配对码。
-3. 后端会为每个已连接设备自动启动 scrcpy 会话。
+3. 后端为在线设备建立并保持 scrcpy 会话。闲置暂停解码，有预览或脚本需求时直接
+   恢复；已有连接和相同 server 均复用，首次推送以外的会话启动不自动亮屏。
 4. 预览默认每五秒一帧；只有需要时再选择其他预览模式和性能档位。
 5. 运行命名 Lua 脚本，或通过 API 直接提交 Lua 源码。
 6. 通过 `/api/v1/events` 接收脚本日志和生命周期事件。
@@ -86,10 +88,10 @@ curl -X POST http://127.0.0.1:27180/api/v1/sessions/DEVICE_SERIAL/start \
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `SCRCPYFORGE_ADDR` | `0.0.0.0:27180` | 后端监听地址，命令行也使用该地址。 |
+| `SCRCPYFORGE_ADDR` | `127.0.0.1:27180` | 后端监听地址，命令行也使用该地址。 |
 | `SCRCPYFORGE_API` | `http://127.0.0.1:27180/api/v1` | 桌面启动辅助脚本使用的 API 地址。 |
 | `SCRCPYFORGE_ADB` | `adb` | ADB 可执行文件路径或命令名。 |
-| `SCRCPYFORGE_SERVER_JAR` | 自动发现 | scrcpy server v4.0 文件。 |
+| `SCRCPYFORGE_SERVER_JAR` | 自动发现 | scrcpy server v5.0 文件。 |
 | `SCRCPYFORGE_DATA_DIR` | 平台用户数据目录 | 可变运行数据根目录。 |
 | `SCRCPYFORGE_SCRIPTS_DIR` | `<数据目录>/scripts` | 命名 Lua 脚本包目录。 |
 | `SCRCPYFORGE_TEMPLATES_DIR` | `<数据目录>/templates` | 保存的截图区域/模板目录。 |
@@ -97,13 +99,16 @@ curl -X POST http://127.0.0.1:27180/api/v1/sessions/DEVICE_SERIAL/start \
 | `SCRCPYFORGE_MDNS_TIMEOUT_MS` | `2000` | 单次 mDNS 发现等待时间，限制在 500–4000 毫秒。 |
 | `SCRCPYFORGE_CV_THREADS` | 依主机而定，默认最多 `4` | OpenCV 模板匹配线程预算。 |
 | `SCRCPYFORGE_DECODE_THREADS` | 主机并行度，最多 `2` | 每个会话的 FFmpeg 解码线程数。 |
+| `SCRCPYFORGE_CAPTURE_PROFILE` | `auto` | 自动及新会话的默认采集档位：`eco`（720/15 FPS/2 Mbps）、`balanced`（960/30 FPS/4 Mbps）、`realtime`（1280/60 FPS/8 Mbps）；API 的显式采集参数优先。 |
 | `SCRCPYFORGE_DECODE_THREAD_TYPE` | `slice` | FFmpeg 线程模式：`slice`、`frame` 或 `none`。 |
+| `SCRCPYFORGE_HWDEC` | `auto` | Linux 优先使用 VA-API，失败时回退软件解码；接受 `auto`、`vaapi`、`disabled`。 |
+| `SCRCPYFORGE_VAAPI_DEVICE` | FFmpeg 自动发现 | 可选的 VA-API DRM render 节点路径。 |
 | `SCRCPYFORGE_AUTH_TOKEN` | 未设置 | 可选；设置后所有非公开 API 需要 Bearer token（至少 16 字节）。 |
 | `SCRCPYFORGE_FONT` | 自动查找平台中文字体 | 可选的界面字体文件。 |
 | `RUST_LOG` | 后端 info 日志 | 标准 tracing 日志过滤器。 |
 
 便携包可在可执行文件旁放置 `scripts/`、`templates/` 和
-`resources/scrcpy-server-v4.0.jar`。除可移植 API 示例外，仓库默认忽略用户脚本
+`resources/scrcpy-server-v5.0.jar`。除可移植 API 示例外，仓库默认忽略用户脚本
 及其图片资源。
 
 ## 自动化与性能

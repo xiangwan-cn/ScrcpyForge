@@ -272,11 +272,34 @@ pub struct FfmpegDecoder {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<Scaler>,
     output_size: (u32, u32),
+    codec_kind: Codec,
+    input_size: (u32, u32),
+    hardware: bool,
+    hardware_frames: u64,
 }
 unsafe impl Send for FfmpegDecoder {}
 
 impl FfmpegDecoder {
     pub fn new(codec_kind: Codec, width: u32, height: u32) -> Result<Self> {
+        let mode = std::env::var("SCRCPYFORGE_HWDEC").unwrap_or_else(|_| "auto".into());
+        if !matches!(mode.as_str(), "auto" | "vaapi" | "disabled") {
+            bail!("SCRCPYFORGE_HWDEC must be auto, vaapi or disabled");
+        }
+        if cfg!(target_os = "linux") && mode != "disabled" {
+            match Self::open(codec_kind, width, height, true) {
+                Ok(decoder) => {
+                    tracing::info!(?codec_kind, "VA-API video decoding enabled");
+                    return Ok(decoder);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "VA-API unavailable; using software decoding")
+                }
+            }
+        }
+        Self::open(codec_kind, width, height, false)
+    }
+
+    fn open(codec_kind: Codec, width: u32, height: u32, hardware: bool) -> Result<Self> {
         if width == 0
             || height == 0
             || !width.is_multiple_of(2)
@@ -294,6 +317,9 @@ impl FfmpegDecoder {
         };
         let codec = codec::decoder::find(id).context("FFmpeg decoder unavailable")?;
         let mut context = codec::context::Context::new_with_codec(codec);
+        unsafe {
+            (*context.as_mut_ptr()).max_pixels = (MAX_VIDEO_DIMENSION as i64).pow(2);
+        }
         let threads = std::env::var("SCRCPYFORGE_DECODE_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -314,14 +340,31 @@ impl FfmpegDecoder {
         let mut threading = ffmpeg::codec::threading::Config::count(threads);
         threading.kind = kind;
         context.set_threading(threading);
+        if hardware {
+            configure_vaapi(&mut context, &codec)?;
+        }
         let decoder = context.decoder().video()?;
         Ok(Self {
             decoder,
             scaler: None,
             output_size: (width, height),
+            codec_kind,
+            input_size: (width, height),
+            hardware,
+            hardware_frames: 0,
         })
     }
     pub fn decode(&mut self, data: &[u8], pts_us: i64) -> Result<Vec<VideoFrame>> {
+        let result = self.decode_packet(data, pts_us);
+        if result.is_err() && self.hardware {
+            tracing::warn!("VA-API decoding failed; retrying with software decoding");
+            *self = Self::open(self.codec_kind, self.input_size.0, self.input_size.1, false)?;
+            return self.decode_packet(data, pts_us);
+        }
+        result
+    }
+
+    fn decode_packet(&mut self, data: &[u8], pts_us: i64) -> Result<Vec<VideoFrame>> {
         let mut packet = ffmpeg::Packet::copy(data);
         packet.set_pts(Some(pts_us));
         let mut frames = Vec::new();
@@ -354,6 +397,32 @@ impl FfmpegDecoder {
                 }
                 return Err(error.into());
             }
+            // Vision and JPEG consumers require CPU pixels. Transfer only the
+            // decoded surface; retain the existing lazy I420/RGB/JPEG path.
+            if decoded.width() == 0
+                || decoded.height() == 0
+                || decoded.width() > MAX_VIDEO_DIMENSION
+                || decoded.height() > MAX_VIDEO_DIMENSION
+            {
+                bail!("decoder returned oversized hardware surface");
+            }
+            let mut downloaded = frame::Video::empty();
+            let decoded = if decoded.format() == Pixel::VAAPI {
+                self.hardware_frames = self.hardware_frames.saturating_add(1);
+                let result = unsafe {
+                    ffmpeg::ffi::av_hwframe_transfer_data(
+                        downloaded.as_mut_ptr(),
+                        decoded.as_ptr(),
+                        0,
+                    )
+                };
+                if result < 0 {
+                    return Err(ffmpeg::Error::from(result).into());
+                }
+                &downloaded
+            } else {
+                &decoded
+            };
             let size = (decoded.width(), decoded.height());
             if size.0 == 0
                 || size.1 == 0
@@ -380,12 +449,12 @@ impl FfmpegDecoder {
                     self.output_size = size;
                 }
                 let mut yuv = frame::Video::new(Pixel::YUV420P, size.0, size.1);
-                self.scaler.as_mut().unwrap().run(&decoded, &mut yuv)?;
+                self.scaler.as_mut().unwrap().run(decoded, &mut yuv)?;
                 Some(yuv)
             } else {
                 None
             };
-            let source = normalized.as_ref().unwrap_or(&decoded);
+            let source = normalized.as_ref().unwrap_or(decoded);
             let cw = size.0.div_ceil(2);
             let ch = size.1.div_ceil(2);
             let y_size = (size.0 as usize)
@@ -412,6 +481,76 @@ impl FfmpegDecoder {
         }
         Ok(frames)
     }
+}
+
+fn configure_vaapi(context: &mut codec::context::Context, codec: &ffmpeg::Codec) -> Result<()> {
+    use ffmpeg::ffi::*;
+    // Only attach a device when this codec advertises a VA-API frame format.
+    let mut supported = false;
+    for index in 0..64 {
+        let config = unsafe { avcodec_get_hw_config(codec.as_ptr(), index) };
+        if config.is_null() {
+            break;
+        }
+        let config = unsafe { &*config };
+        if config.device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+            && config.pix_fmt == AVPixelFormat::AV_PIX_FMT_VAAPI
+            && config.methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
+        {
+            supported = true;
+            break;
+        }
+    }
+    if !supported {
+        bail!("codec has no VA-API hardware configuration");
+    }
+    let device_name = std::env::var("SCRCPYFORGE_VAAPI_DEVICE")
+        .ok()
+        .map(std::ffi::CString::new)
+        .transpose()?;
+    let mut device = std::ptr::null_mut();
+    let result = unsafe {
+        av_hwdevice_ctx_create(
+            &mut device,
+            AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            device_name
+                .as_ref()
+                .map_or(std::ptr::null(), |name| name.as_ptr()),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result < 0 {
+        unsafe {
+            av_buffer_unref(&mut device);
+        }
+        return Err(ffmpeg::Error::from(result).into());
+    }
+    // AVCodecContext owns and releases this reference on every exit path.
+    unsafe {
+        (*context.as_mut_ptr()).hw_device_ctx = device;
+        (*context.as_mut_ptr()).get_format = Some(vaapi_pixel_format);
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn vaapi_pixel_format(
+    _context: *mut ffmpeg::ffi::AVCodecContext,
+    formats: *const ffmpeg::ffi::AVPixelFormat,
+) -> ffmpeg::ffi::AVPixelFormat {
+    use ffmpeg::ffi::AVPixelFormat;
+    if formats.is_null() {
+        return AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    let mut candidate = formats;
+    while *candidate != AVPixelFormat::AV_PIX_FMT_NONE {
+        if *candidate == AVPixelFormat::AV_PIX_FMT_VAAPI {
+            return *candidate;
+        }
+        candidate = candidate.add(1);
+    }
+    // Let the Rust wrapper reopen a software codec if VA-API cannot be used.
+    AVPixelFormat::AV_PIX_FMT_NONE
 }
 fn copy_plane(
     frame: &frame::Video,
@@ -443,6 +582,66 @@ fn copy_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vaapi_format_selects_hardware_surface() {
+        use ffmpeg::ffi::AVPixelFormat::*;
+        let formats = [AV_PIX_FMT_YUV420P, AV_PIX_FMT_VAAPI, AV_PIX_FMT_NONE];
+        assert_eq!(
+            unsafe { vaapi_pixel_format(std::ptr::null_mut(), formats.as_ptr()) },
+            AV_PIX_FMT_VAAPI
+        );
+        assert_eq!(
+            unsafe { vaapi_pixel_format(std::ptr::null_mut(), std::ptr::null()) },
+            AV_PIX_FMT_NONE
+        );
+    }
+
+    // Opt-in hardware smoke test using a one-frame 128x128 Annex-B H.264
+    // fixture. Ordinary source tests do not depend on a GPU or external tools.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardware_fixture_preserves_cpu_vision_frames() {
+        let Some(path) = std::env::var_os("SCRCPYFORGE_TEST_VIDEO") else {
+            return;
+        };
+        let packet = std::fs::read(path).unwrap();
+        let mut reference = None;
+        for hardware in [false, true] {
+            let mut decoder = FfmpegDecoder::open(Codec::H264, 128, 128, hardware).unwrap();
+            let frames = decoder.decode(&packet, 0).unwrap();
+            assert_eq!(
+                decoder.hardware, hardware,
+                "hardware decoding unexpectedly fell back"
+            );
+            assert!(!frames.is_empty());
+            assert_eq!(decoder.hardware_frames > 0, hardware);
+            assert_eq!((frames[0].width, frames[0].height), (128, 128));
+            assert_eq!(frames[0].rgb().unwrap().len(), 128 * 128 * 3);
+            let rgb = frames[0].rgb().unwrap();
+            if let Some(reference) = &reference {
+                assert!(rgb
+                    .iter()
+                    .zip(reference)
+                    .all(|(left, right): (&u8, &u8)| left.abs_diff(*right) <= 2));
+            } else {
+                reference = Some(rgb.to_vec());
+            }
+            assert_eq!(&frames[0].jpeg().unwrap()[..2], &[0xff, 0xd8]);
+        }
+    }
+
+    #[test]
+    fn unavailable_hardware_falls_back_to_software_when_requested() {
+        let Some(path) = std::env::var_os("SCRCPYFORGE_TEST_FALLBACK_VIDEO") else {
+            return;
+        };
+        let packet = std::fs::read(path).unwrap();
+        let mut decoder = FfmpegDecoder::new(Codec::H264, 128, 128).unwrap();
+        let frames = decoder.decode(&packet, 0).unwrap();
+        assert!(!decoder.hardware);
+        assert!(!frames.is_empty());
+        assert_eq!(frames[0].rgb().unwrap().len(), 128 * 128 * 3);
+    }
     #[test]
     fn i420_rgb_is_lazy_cached_and_jpeg_is_valid() {
         let frame = VideoFrame::new_i420(2, 2, vec![128, 128, 128, 128, 128, 128], 0);

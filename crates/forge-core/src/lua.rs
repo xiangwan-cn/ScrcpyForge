@@ -222,13 +222,25 @@ pub fn run_frames_for_generation(
             add_script_paths(&lua, &forge, script_dir)?;
             if frame_root.is_some() {
                 let load_root = frame_root.clone();
-                let load_serial = serial.clone();
+                // Unverified transport identities are connection-scoped. Use
+                // the historical route key until a verified physical ID exists,
+                // so later verification can still migrate learned regions.
+                let state_key = if session.device_id.starts_with("sf-link-") {
+                    serial.clone()
+                } else {
+                    session.device_id.clone()
+                };
+                let load_id = state_key.clone();
+                let mut legacy_keys = vec![serial.clone()];
+                legacy_keys.extend(session.aliases.iter().cloned());
                 forge.set(
                     "_vision_state_load",
-                    lua.create_function(move |_, ()| read_vision_state(&load_root, &load_serial))?,
+                    lua.create_function(move |_, ()| {
+                        read_device_vision_state(&load_root, &load_id, &legacy_keys)
+                    })?,
                 )?;
                 let save_root = frame_root.clone();
-                let save_serial = serial.clone();
+                let save_serial = state_key;
                 forge.set(
                     "_vision_state_save",
                     lua.create_function(move |_, content: String| {
@@ -516,6 +528,25 @@ fn read_vision_state(root: &Option<PathBuf>, serial: &str) -> mlua::Result<Optio
     std::fs::read_to_string(path)
         .map(Some)
         .map_err(LuaError::external)
+}
+
+/// Preserve learned regions across transport changes. Existing serial-keyed
+/// files remain untouched and can seed the stable physical-device file.
+fn read_device_vision_state(
+    root: &Option<PathBuf>,
+    device_id: &str,
+    legacy: &[String],
+) -> mlua::Result<Option<String>> {
+    if let Some(value) = read_vision_state(root, device_id)? {
+        return Ok(Some(value));
+    }
+    for serial in legacy.iter().filter(|serial| serial.as_str() != device_id) {
+        if let Some(value) = read_vision_state(root, serial)? {
+            write_vision_state(root, device_id, &value)?;
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
 }
 
 fn write_vision_state(root: &Option<PathBuf>, serial: &str, content: &str) -> mlua::Result<()> {
@@ -1382,6 +1413,35 @@ mod tests {
             .eval::<String>()
             .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn physical_roi_state_reuses_legacy_transport_without_deleting_it() {
+        let dir =
+            std::env::temp_dir().join(format!("forge-roi-migration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = Some(dir.clone());
+        write_vision_state(&root, "old-route", "state-v1").unwrap();
+        assert_eq!(
+            read_device_vision_state(&root, "physical-id", &["old-route".into()])
+                .unwrap()
+                .as_deref(),
+            Some("state-v1")
+        );
+        assert_eq!(
+            read_vision_state(&root, "old-route").unwrap().as_deref(),
+            Some("state-v1")
+        );
+        assert_eq!(
+            read_device_vision_state(&root, "physical-id", &["new-route".into()])
+                .unwrap()
+                .as_deref(),
+            Some("state-v1")
+        );
+        for key in ["old-route", "physical-id"] {
+            let _ = std::fs::remove_file(vision_state_path(&root, key).unwrap());
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
