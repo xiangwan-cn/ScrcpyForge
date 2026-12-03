@@ -11,6 +11,9 @@ use ffmpeg_next as ffmpeg;
 
 use crate::protocol::stream::Codec;
 
+mod mp4;
+pub use mp4::H264Mp4Muxer;
+
 const MAX_VIDEO_DIMENSION: u32 = 8192;
 
 extern "C" {

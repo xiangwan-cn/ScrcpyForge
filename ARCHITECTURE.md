@@ -130,3 +130,28 @@ five-second cooperative callback deadline. Native OpenCV and blocking host
 calls are not preemptible until they return. Every captured frame replaces the
 latest-only script slot; slow callbacks skip pending frames instead of creating
 a queue or changing capture geometry.
+
+### Built-in Web console
+
+The daemon embeds the Web shell, CSS and small ES modules and applies the same
+API authentication middleware. The LAN allowlist exposes the supported console
+operations only. A visible real-time Web workspace subscribes to bounded H264 access units,
+independently of the decoded FrameHub, and remuxes them with existing
+libavformat into fragmented MP4. Native browser MSE handles decoding.
+No packet copy or muxer exists without direct viewers. A lagged or changed
+stream ends at the HTTP boundary instead of delivering obsolete deltas.
+H264 uses scrcpy's native two-second keyframe interval. The bounded GOP
+cache covers the supported capture rates within its byte budget. A browser
+joining a shared stream waits for a natural keyframe; browser demand alone
+does not reset an active decoded stream. Browser playback counters are
+sampled on a low-frequency timer only while direct preview is active.
+Other preview modes and unsupported direct playback use conditional latest
+JPEGs with at most one in flight; no change is made to the shared session
+preview mode. Browser controls carry a session ID and displayed geometry, and
+share the device operation lock with script/capture transitions. Manual touches,
+keys, text and screen-power commands also work during a script, through its
+same serialized control writer; rotation is locked to preserve script geometry.
+Template selection explicitly retains a bounded, expiring decoded frame and uses the
+existing atomic PNG writer. Browser events subscribe to the existing broadcast
+channel through a bounded HTTP stream. There is no separate Web process,
+decoder, periodic preview producer or event history when the console is unused.

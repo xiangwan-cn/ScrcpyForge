@@ -1,5 +1,6 @@
-//! Optional LAN-only template acquisition. The loopback control API stays
-//! separate; a short LAN PIN must never authorize device input or scripts.
+//! Optional trusted-LAN web console, using the configured token. Only the
+//! explicitly supported browser operations are exposed; raw script upload,
+//! daemon shutdown and other local integration APIs remain unavailable.
 use anyhow::{bail, Context, Result};
 use axum::http::{uri::Authority, Method};
 use serde::Deserialize;
@@ -160,17 +161,61 @@ fn private_peer(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn web_route_allowed(method: &Method, path: &str) -> bool {
-    if matches!(*method, Method::GET | Method::HEAD)
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    if read
+        && (crate::web::public_asset(path)
+            || matches!(
+                path,
+                "/api/v2/health"
+                    | "/api/v2/state"
+                    | "/api/v2/capabilities"
+                    | "/api/v2/metrics"
+                    | "/api/v2/devices/pairing-services"
+                    | "/api/v2/scripts"
+                    | "/api/v2/scripts/runs"
+                    | "/api/v2/web/events"
+                    | "/api/v2/web/templates"
+                    | "/api/v2/web/templates/image"
+            ))
+    {
+        return true;
+    }
+    if *method == Method::POST
         && matches!(
             path,
-            "/" | "/api/v2/health" | "/api/v2/state" | "/api/v2/capabilities"
+            "/api/v2/devices/scan"
+                | "/api/v2/devices/connect"
+                | "/api/v2/devices/pair"
+                | "/api/v2/scripts/run-named"
+                | "/api/v2/scripts/run-all"
+                | "/api/v2/scripts/stop-all"
+                | "/api/v2/web/default-capture-profile"
         )
     {
         return true;
     }
+    // Exact segment structure, not prefix matching on arbitrary API routes.
     let parts = path.split('/').collect::<Vec<_>>();
-    matches!(parts.as_slice(),["","api","v2","sessions",serial,last] if !serial.is_empty() &&
-        (((*last=="frame.jpg") && matches!(*method,Method::GET|Method::HEAD)) || ((*last=="regions") && *method==Method::POST)))
+    match parts.as_slice() {
+        ["", "api", "v2", "sessions", serial, action] if !serial.is_empty() => {
+            (*action == "frame.jpg" && read)
+                || (*method == Method::POST
+                    && matches!(*action, "start" | "stop" | "capture-profile" | "regions"))
+        }
+        ["", "api", "v2", "scripts", "devices", serial, "stop"] => {
+            !serial.is_empty() && *method == Method::POST
+        }
+        ["", "api", "v2", "web", "devices", serial, action] => {
+            !serial.is_empty()
+                && ((*action == "video.mp4" && *method == Method::GET)
+                    || (*method == Method::POST
+                        && matches!(*action, "control" | "snapshot" | "region")))
+        }
+        ["", "api", "v2", "web", "scripts", name] => !name.is_empty() && read,
+        ["", "api", "v2", "web", "snapshots", id] => !id.is_empty() && *method == Method::DELETE,
+        ["", "api", "v2", "web", "templates"] => *method == Method::DELETE,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -212,24 +257,55 @@ mod tests {
         assert_eq!(lan.authorize(Some("1234")), AuthDecision::RateLimited);
     }
     #[test]
-    fn lan_web_does_not_authorize_control_routes() {
-        assert!(web_route_allowed(&Method::GET, "/api/v2/state"));
-        assert!(web_route_allowed(
-            &Method::GET,
-            "/api/v2/sessions/device/frame.jpg"
-        ));
-        assert!(web_route_allowed(
-            &Method::POST,
-            "/api/v2/sessions/device/regions"
-        ));
+    fn lan_web_allows_only_supported_console_operations() {
+        for path in [
+            "/",
+            "/web/app.css",
+            "/web/app.js",
+            "/web/direct_preview.js",
+            "/api/v2/web/devices/device/video.mp4",
+            "/api/v2/state",
+            "/api/v2/web/events",
+            "/api/v2/web/templates",
+            "/api/v2/web/templates/image",
+            "/api/v2/web/scripts/demo",
+            "/api/v2/sessions/device/frame.jpg",
+        ] {
+            assert!(web_route_allowed(&Method::GET, path), "{path}");
+        }
+        for path in [
+            "/api/v2/devices/pair",
+            "/api/v2/devices/connect",
+            "/api/v2/devices/scan",
+            "/api/v2/scripts/run-named",
+            "/api/v2/scripts/run-all",
+            "/api/v2/scripts/stop-all",
+            "/api/v2/scripts/devices/device/stop",
+            "/api/v2/sessions/device/start",
+            "/api/v2/sessions/device/stop",
+            "/api/v2/sessions/device/capture-profile",
+            "/api/v2/sessions/device/regions",
+            "/api/v2/web/devices/device/control",
+            "/api/v2/web/devices/device/snapshot",
+            "/api/v2/web/devices/device/region",
+            "/api/v2/web/default-capture-profile",
+        ] {
+            assert!(web_route_allowed(&Method::POST, path), "{path}");
+        }
         for path in [
             "/api/v2/shutdown",
             "/api/v2/scripts/run",
             "/api/v2/devices/device/input",
-            "/api/v2/sessions/device/start",
-            "/api/v2/sessions/device/stop",
+            "/api/v2/sessions/stop-all",
+            "/api/v2/sessions/device/preview-mode",
+            "/api/v2/web/devices/device/control/unexpected",
         ] {
-            assert!(!web_route_allowed(&Method::POST, path));
+            assert!(!web_route_allowed(&Method::POST, path), "{path}");
         }
+        assert!(web_route_allowed(&Method::DELETE, "/api/v2/web/templates"));
+        assert!(!web_route_allowed(
+            &Method::GET,
+            "/api/v2/devices/device/screenshot"
+        ));
     }
 }

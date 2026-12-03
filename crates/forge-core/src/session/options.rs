@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SCRCPY_SERVER_VERSION: &str = "5.0.1";
+/// MediaCodec's native H264 I-frame interval, in seconds. Keep the bounded
+/// Web preview bootstrap compatible with the existing capture stream.
+pub(super) const H264_IFRAME_INTERVAL_SECONDS: u32 = 2;
 const SERVER_JAR_NAME: &str = "scrcpy-server-v5.0.1.jar";
 
 #[derive(Debug, Clone)]

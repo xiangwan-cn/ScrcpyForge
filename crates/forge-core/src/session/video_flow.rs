@@ -1,5 +1,5 @@
 //! Ordered scrcpy stream transitions and ownership of the FFmpeg decoder.
-use super::{frames::FrameHub, input::VideoResetRequest};
+use super::{encoded::EncodedHub, frames::FrameHub, input::VideoResetRequest};
 use crate::{
     protocol::stream::{Codec, PacketReader, StreamPacket},
     video::FfmpegDecoder,
@@ -70,6 +70,7 @@ impl VideoFlow {
         frames: &FrameHub,
         packets: &mpsc::Sender<DecoderPacket>,
         resets: &mpsc::Sender<VideoResetRequest>,
+        encoded: &EncodedHub,
     ) -> Result<bool> {
         let (demanded, epoch) = frames.video_state();
         let changed = self.epoch != epoch || self.demanded != demanded;
@@ -108,7 +109,19 @@ impl VideoFlow {
                 // control socket merely because the reset has to wait.
                 self.retry_at = Instant::now() + Duration::from_millis(250);
             }
+            let _ = encoded.take_keyframe_request();
             return Ok(true);
+        }
+        if encoded.take_keyframe_request()
+            && !self.demanded
+            && !self.awaiting_header
+            && !self.awaiting_keyframe
+        {
+            // A Web viewer must not reset an active script or decoded preview.
+            // Only a lone viewer of a suspended decode stream may request the
+            // existing reset. Other viewers wait for a natural keyframe or
+            // fall back to the existing JPEG path.
+            let _ = request_video_reset(resets).await?;
         }
         Ok(changed)
     }
@@ -154,6 +167,7 @@ async fn request_video_reset(resets: &mpsc::Sender<VideoResetRequest>) -> Result
 
 pub(super) struct VideoReader {
     pub(super) frames: Arc<FrameHub>,
+    pub(super) encoded: Arc<EncodedHub>,
     pub(super) size: Arc<RwLock<(u32, u32)>>,
     pub(super) alive: Arc<AtomicBool>,
     pub(super) packets: mpsc::Sender<DecoderPacket>,
@@ -169,6 +183,7 @@ impl VideoReader {
     ) -> Result<()> {
         let Self {
             frames,
+            encoded,
             size,
             alive,
             packets,
@@ -179,7 +194,7 @@ impl VideoReader {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while alive.load(Ordering::Acquire) {
-            flow.sync(&frames, &packets, &resets).await?;
+            flow.sync(&frames, &packets, &resets, &encoded).await?;
             let packet = {
                 // Keep the future pinned across demand changes. read_exact is
                 // not cancellation-safe in the middle of a packet header/body.
@@ -190,20 +205,21 @@ impl VideoReader {
                         biased;
                         _ = notify.notified() => {
                             if !alive.load(Ordering::Acquire) { return Ok(()) }
-                            flow.sync(&frames, &packets, &resets).await?;
+                            flow.sync(&frames, &packets, &resets, &encoded).await?;
                         }
                         _ = tick.tick() => {
                             if !alive.load(Ordering::Acquire) { return Ok(()) }
-                            flow.sync(&frames, &packets, &resets).await?;
+                            flow.sync(&frames, &packets, &resets, &encoded).await?;
                         }
                         result = &mut read => break result?,
                     }
                 }
             };
-            let discard = flow.sync(&frames, &packets, &resets).await?;
+            let discard = flow.sync(&frames, &packets, &resets, &encoded).await?;
             match packet {
                 StreamPacket::Session { width, height, .. } => {
                     validate_video_dimensions(width, height)?;
+                    encoded.header(width, height);
                     let epoch = if discard {
                         None
                     } else {
@@ -234,6 +250,11 @@ impl VideoReader {
                     keyframe,
                     data,
                 } => {
+                    frames.record_source_packet();
+                    // The wire stream remains available even when decoded
+                    // frames have no consumers. Fanout copies only compressed
+                    // bytes and only while at least one direct viewer exists.
+                    encoded.publish(pts_us.unwrap_or(0), keyframe, &data);
                     if discard || !flow.accept_media(keyframe) {
                         continue;
                     }
@@ -413,6 +434,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_viewer_receives_packets_while_decoded_frames_stay_suspended() {
+        use crate::session::encoded::EncodedEvent;
+        let hub = Arc::new(FrameHub::new());
+        let encoded = Arc::new(EncodedHub::new(2, 2, hub.demand_notify()));
+        let mut direct = encoded.subscribe();
+        let size = Arc::new(RwLock::new((2, 2)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (mut wire, video) = tokio::io::duplex(1024);
+        let (packet_tx, mut packet_rx) = mpsc::channel(8);
+        let (reset_tx, mut reset_rx) = mpsc::channel(1);
+        let task = tokio::spawn(
+            VideoReader {
+                frames: hub.clone(),
+                encoded: encoded.clone(),
+                size,
+                alive: alive.clone(),
+                packets: packet_tx,
+                resets: reset_tx,
+            }
+            .run(video, PacketReader::default(), Codec::H264),
+        );
+
+        wire.write_all(&encoded_packet(true, 1, &[1, 2]))
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), direct.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, EncodedEvent::Frame(frame) if frame.data.as_ref() == [1, 2]));
+        assert!(!hub.video_demand());
+        assert!(packet_rx.try_recv().is_err());
+        assert_eq!(hub.metrics_now().source_packets, 1);
+        assert_eq!(hub.metrics_now().decoded_frames, 0);
+
+        direct.request_keyframe();
+        let reset = tokio::time::timeout(Duration::from_secs(1), reset_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        reset.send(Ok(())).unwrap();
+        let mut header = (1u64 << 63).to_be_bytes().to_vec();
+        header[4..8].copy_from_slice(&2u32.to_be_bytes());
+        header.extend(4u32.to_be_bytes());
+        wire.write_all(&header).await.unwrap();
+        wire.write_all(&encoded_packet(true, 2, &[3, 4]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            direct.recv().await.unwrap(),
+            EncodedEvent::Header { epoch: 2 }
+        ));
+        assert!(
+            matches!(direct.recv().await.unwrap(), EncodedEvent::Frame(frame) if frame.epoch == 2 && frame.height == 4)
+        );
+        assert!(!hub.video_demand());
+        assert!(packet_rx.try_recv().is_err());
+
+        drop(direct);
+        assert_eq!(encoded.viewers(), 0);
+        alive.store(false, Ordering::Release);
+        hub.demand_notify().notify_one();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_request_does_not_reset_active_decoder() {
+        let hub = Arc::new(FrameHub::new());
+        let _lease = hub.acquire_frame_request();
+        let (demanded, epoch) = hub.video_state();
+        let mut flow = VideoFlow {
+            demanded,
+            epoch,
+            ..VideoFlow::new()
+        };
+        let encoded = Arc::new(EncodedHub::new(2, 2, hub.demand_notify()));
+        let viewer = encoded.subscribe();
+        let (packet_tx, _packet_rx) = mpsc::channel(8);
+        let (reset_tx, mut reset_rx) = mpsc::channel(1);
+        viewer.request_keyframe();
+        assert!(!flow
+            .sync(&hub, &packet_tx, &reset_tx, &encoded)
+            .await
+            .unwrap());
+        assert!(reset_rx.try_recv().is_err());
+        assert!(hub.video_demand());
+    }
+
+    #[tokio::test]
     async fn reader_keeps_partial_packets_and_requires_a_fresh_reset_header_and_keyframe() {
         let hub = Arc::new(FrameHub::new());
         let size = Arc::new(RwLock::new((2, 2)));
@@ -423,6 +533,7 @@ mod tests {
         let task = tokio::spawn(
             VideoReader {
                 frames: hub.clone(),
+                encoded: Arc::new(EncodedHub::new(2, 2, hub.demand_notify())),
                 size: size.clone(),
                 alive: alive.clone(),
                 packets: packet_tx,

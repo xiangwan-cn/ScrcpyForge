@@ -32,8 +32,30 @@ fn validate(preferences: &Preferences) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn load_default(path: &Path) -> Result<Option<CaptureProfile>> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if data.len() > 1024 {
+        bail!("default capture profile file is too large");
+    }
+    Ok(Some(
+        serde_json::from_slice(&data).context("invalid default capture profile")?,
+    ))
+}
+
+pub(crate) fn save_default(path: &Path, profile: CaptureProfile) -> Result<()> {
+    atomic_save(path, &profile)
+}
+
 pub(crate) fn save(path: &Path, preferences: &Preferences) -> Result<()> {
     validate(preferences)?;
+    atomic_save(path, preferences)
+}
+
+fn atomic_save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let parent = path
         .parent()
         .context("capture preferences path has no parent")?;
@@ -48,7 +70,7 @@ pub(crate) fn save(path: &Path, preferences: &Preferences) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(preferences)?)?;
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)?;
@@ -63,6 +85,20 @@ pub(crate) fn save(path: &Path, preferences: &Preferences) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_profile_round_trip_is_separate_from_device_choices() {
+        let dir = std::env::temp_dir().join(format!("sf-default-capture-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("default-capture-profile.json");
+        let result = (|| -> Result<()> {
+            assert_eq!(load_default(&path)?, None);
+            save_default(&path, CaptureProfile::Balanced)?;
+            assert_eq!(load_default(&path)?, Some(CaptureProfile::Balanced));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(dir);
+        result.unwrap();
+    }
+
     #[test]
     fn capture_choices_round_trip_without_affecting_other_devices() {
         let dir = std::env::temp_dir().join(format!("sf-capture-test-{}", uuid::Uuid::new_v4()));

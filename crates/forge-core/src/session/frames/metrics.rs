@@ -9,6 +9,11 @@ use std::{
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionMetrics {
+    /// Media packets accepted by the existing reader, independent of decoder
+    /// demand. This is an arrival rate, not an advertised capture FPS limit.
+    pub source_packets: u64,
+    pub source_fps: f64,
+    pub last_packet_age_ms: Option<f64>,
     pub decoded_frames: u64,
     pub preview_frames: u64,
     pub preview_dropped_frames: u64,
@@ -45,6 +50,8 @@ pub struct SessionMetrics {
 
 #[derive(Default)]
 pub(super) struct MetricWindow {
+    pub(super) received: VecDeque<Instant>,
+    pub(super) last_received: Option<Instant>,
     pub(super) decoded: VecDeque<Instant>,
     pub(super) previewed: VecDeque<Instant>,
     pub(super) scripted: VecDeque<Instant>,
@@ -63,10 +70,16 @@ impl FrameHub {
         let published = self.script_published.load(Ordering::Relaxed);
         let cutoff = Instant::now() - Duration::from_secs(5);
         let mut window = self.window.lock().unwrap();
+        prune(&mut window.received, cutoff);
         prune(&mut window.decoded, cutoff);
         prune(&mut window.previewed, cutoff);
         prune(&mut window.scripted, cutoff);
         let seconds = self.started.elapsed().as_secs_f64().clamp(0.001, 5.0);
+        let source_fps = window.received.len() as f64 / seconds;
+        let last_packet_age_ms = window
+            .last_received
+            .map(|last| last.elapsed().as_secs_f64() * 1000.0);
+        let source_packets = self.source_packets.load(Ordering::Relaxed);
         let decoded_fps = window.decoded.len() as f64 / seconds;
         let preview_fps = window.previewed.len() as f64 / seconds;
         let script_fps = window.scripted.len() as f64 / seconds;
@@ -100,6 +113,9 @@ impl FrameHub {
         let script_active = script.active;
         drop(script);
         SessionMetrics {
+            source_packets,
+            source_fps,
+            last_packet_age_ms,
             decoded_frames: decoded,
             preview_frames: preview,
             preview_dropped_frames: self.preview_dropped.load(Ordering::Relaxed),
@@ -133,6 +149,12 @@ impl FrameHub {
             idle_for_ms,
             preview_profile,
         }
+    }
+    pub(in crate::session) fn record_source_packet(&self) {
+        let mut window = self.window.lock().unwrap();
+        push_time(&mut window.received);
+        window.last_received = window.received.back().copied();
+        self.source_packets.fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_script_for_generation(
         &self,

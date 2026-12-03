@@ -1,6 +1,6 @@
 //! ADB forwards, scrcpy server startup/handshake, and resource rollback.
 use super::{
-    options::{SessionOptions, SCRCPY_SERVER_VERSION},
+    options::{SessionOptions, H264_IFRAME_INTERVAL_SECONDS, SCRCPY_SERVER_VERSION},
     video_flow::validate_video_dimensions,
 };
 use crate::{
@@ -379,6 +379,14 @@ fn server_arguments(
         format!("max_fps={}", options.max_fps),
         format!("stay_awake={}", options.stay_awake),
     ]);
+    if options.codec == Codec::H264 {
+        // Reuse the upstream scrcpy MediaFormat option; no additional encoder
+        // or custom refresh protocol. Geometry, frame rate and bitrate stay
+        // under the existing capture settings.
+        args.push(format!(
+            "video_codec_options=i-frame-interval={H264_IFRAME_INTERVAL_SECONDS}"
+        ));
+    }
     if let Some(encoder) = options.encoder.as_deref() {
         args.push(format!("video_encoder={encoder}"));
     }
@@ -388,6 +396,20 @@ fn server_arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn h264_uses_the_native_keyframe_interval() {
+        let mut options = SessionOptions::default();
+        let target = AdbTarget::serial("phone");
+        let args = server_arguments(&target, "00000001", &options, false);
+        assert!(args
+            .iter()
+            .any(|arg| arg == "video_codec_options=i-frame-interval=2"));
+        options.codec = Codec::H265;
+        let args = server_arguments(&target, "00000001", &options, false);
+        assert!(!args
+            .iter()
+            .any(|arg| arg.starts_with("video_codec_options=")));
+    }
     #[test]
     fn recovering_a_session_does_not_power_on_the_screen() {
         let args = server_arguments(

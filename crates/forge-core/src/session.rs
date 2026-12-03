@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -18,8 +18,10 @@ use tokio::{
     sync::{mpsc, Mutex, RwLock},
 };
 
+pub mod encoded;
 pub mod frames;
 pub(crate) mod input;
+pub use input::InputNotDispatched;
 pub mod options;
 mod transport;
 mod video_flow;
@@ -43,11 +45,14 @@ pub struct ScrcpySession {
     pub capture: CaptureSettings,
     pub size: Arc<RwLock<(u32, u32)>>,
     pub frames: Arc<FrameHub>,
+    pub encoded: Arc<encoded::EncodedHub>,
     input: Arc<Mutex<Option<mpsc::Sender<InputBatch>>>>,
     server: Arc<Mutex<Option<Child>>>,
     forward_ports: [u16; 2],
     alive: Arc<AtomicBool>,
     cleanup_started: Arc<AtomicBool>,
+    // The control socket acknowledges writes, not the physical display state.
+    requested_screen_power: AtomicU8,
 }
 impl ScrcpySession {
     pub async fn connect(serial: String, options: SessionOptions) -> Result<Self> {
@@ -136,6 +141,11 @@ impl ScrcpySession {
         } = open_transport(target, options, adb, guard).await?;
         options.validate_capture_geometry(width, height)?;
         let frames = Arc::new(FrameHub::new());
+        let encoded = Arc::new(encoded::EncodedHub::new(
+            width,
+            height,
+            frames.demand_notify(),
+        ));
         let size = Arc::new(RwLock::new((width, height)));
         let alive = Arc::new(AtomicBool::new(true));
         let cleanup_started = Arc::new(AtomicBool::new(false));
@@ -157,11 +167,13 @@ impl ScrcpySession {
                 )
             })?;
         let reader_frames = frames.clone();
+        let reader_encoded = encoded.clone();
         let reader_size = size.clone();
         let reader_alive = alive.clone();
         tokio::spawn(async move {
             let result = VideoReader {
                 frames: reader_frames.clone(),
+                encoded: reader_encoded,
                 size: reader_size,
                 alive: reader_alive.clone(),
                 packets: packet_tx,
@@ -197,13 +209,24 @@ impl ScrcpySession {
             capture: options.capture_settings(),
             size,
             frames,
+            encoded,
             input,
             server,
             forward_ports,
             alive,
             cleanup_started,
+            requested_screen_power: AtomicU8::new(0),
         };
         Ok(session)
+    }
+
+    /// The last display-power command sent in this session, if any.
+    pub fn requested_screen_power(&self) -> Option<bool> {
+        match self.requested_screen_power.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     pub fn is_alive(&self) -> bool {

@@ -20,6 +20,20 @@ const MAX_SWIPE_STEPS: u64 = 240;
 const MAX_MULTI_TOUCH: usize = 10;
 const MAX_TAP_RADIUS: u32 = 4096;
 
+/// A control request rejected before any bytes were sent. In particular, a
+/// queued gesture expiring is not a transport failure and must not be retried
+/// automatically by a caller.
+#[derive(Debug)]
+pub struct InputNotDispatched(&'static str);
+
+impl std::fmt::Display for InputNotDispatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InputNotDispatched {}
+
 pub(super) struct InputBatch {
     messages: Vec<(Vec<u8>, Duration)>,
     deadline: tokio::time::Instant,
@@ -131,9 +145,10 @@ pub(super) async fn run_control_writer<W: tokio::io::AsyncWrite + Unpin>(
         };
         if !can_start() {
             reject_pending_input(&batch.state, &frames);
-            let _ = batch.done.send(Err(anyhow::anyhow!(
-                "input expired or was cancelled before dispatch"
-            )));
+            let _ = batch.done.send(Err(InputNotDispatched(
+                "input expired or was cancelled before dispatch",
+            )
+            .into()));
             continue;
         }
         if batch
@@ -146,9 +161,9 @@ pub(super) async fn run_control_writer<W: tokio::io::AsyncWrite + Unpin>(
             )
             .is_err()
         {
-            let _ = batch
-                .done
-                .send(Err(anyhow::anyhow!("input expired before dispatch")));
+            let _ = batch.done.send(Err(
+                InputNotDispatched("input expired before dispatch").into()
+            ));
             continue;
         }
         if !can_start() {
@@ -156,9 +171,10 @@ pub(super) async fn run_control_writer<W: tokio::io::AsyncWrite + Unpin>(
             // sent yet; reject without leaving an obsolete gesture queued.
             batch.state.store(INPUT_REJECTED, Ordering::Release);
             frames.record_input_rejected();
-            let _ = batch.done.send(Err(anyhow::anyhow!(
-                "input expired or was cancelled before dispatch"
-            )));
+            let _ = batch.done.send(Err(InputNotDispatched(
+                "input expired or was cancelled before dispatch",
+            )
+            .into()));
             continue;
         }
         let started = Instant::now();
@@ -248,31 +264,47 @@ impl ScrcpySession {
         }) {
             self.frames.record_input_rejected();
             return Err(match error {
-                mpsc::error::TrySendError::Full(_) => anyhow::anyhow!("input queue busy"),
-                mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!("input writer stopped"),
+                mpsc::error::TrySendError::Full(_) => InputNotDispatched("input queue busy").into(),
+                mpsc::error::TrySendError::Closed(_) => {
+                    InputNotDispatched("input writer stopped").into()
+                }
             });
         }
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 if reject_pending_input(&state, &self.frames) {
-                    bail!("input writer stopped before dispatch");
+                    return Err(InputNotDispatched("input writer stopped before dispatch").into());
                 }
                 bail!("input writer stopped; outcome may be unknown")
             }
             Err(_) => {
                 if reject_pending_input(&state, &self.frames) {
-                    bail!("input expired before dispatch");
+                    return Err(InputNotDispatched("input expired before dispatch").into());
                 }
                 if state.load(Ordering::Acquire) == INPUT_STARTED {
                     bail!("input timed out after dispatch; outcome may be unknown");
                 }
-                bail!("input expired before dispatch")
+                Err(InputNotDispatched("input expired before dispatch").into())
             }
         }
     }
     pub async fn tap(&self, x: i32, y: i32) -> Result<()> {
-        let (w, h) = *self.size.read().await;
+        let size = *self.size.read().await;
+        self.tap_at_size(x, y, size).await
+    }
+
+    /// Bind browser gestures to the dimensions of the displayed image.
+    /// Encode that same size even if a rotation races the control write;
+    /// scrcpy rejects touches targeting a different video size.
+    pub async fn tap_in_frame(&self, x: i32, y: i32, size: (u32, u32)) -> Result<()> {
+        if *self.size.read().await != size {
+            bail!("capture dimensions changed")
+        }
+        self.tap_at_size(x, y, size).await
+    }
+
+    async fn tap_at_size(&self, x: i32, y: i32, (w, h): (u32, u32)) -> Result<()> {
         validate_point(x, y, w, h)?;
         let mut bytes = control::touch(control::TouchAction::Down, x, y, w as u16, h as u16);
         bytes.extend(control::touch(
@@ -298,7 +330,31 @@ impl ScrcpySession {
         .await
     }
     pub async fn swipe(&self, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u64) -> Result<()> {
-        let (w, h) = *self.size.read().await;
+        let size = *self.size.read().await;
+        self.swipe_at_size((x1, y1), (x2, y2), duration_ms, size)
+            .await
+    }
+
+    pub async fn swipe_in_frame(
+        &self,
+        from: (i32, i32),
+        to: (i32, i32),
+        duration_ms: u64,
+        size: (u32, u32),
+    ) -> Result<()> {
+        if *self.size.read().await != size {
+            bail!("capture dimensions changed")
+        }
+        self.swipe_at_size(from, to, duration_ms, size).await
+    }
+
+    async fn swipe_at_size(
+        &self,
+        (x1, y1): (i32, i32),
+        (x2, y2): (i32, i32),
+        duration_ms: u64,
+        (w, h): (u32, u32),
+    ) -> Result<()> {
         if !(1..=MAX_SWIPE_DURATION_MS).contains(&duration_ms) {
             bail!("swipe duration_ms must be between 1 and {MAX_SWIPE_DURATION_MS}")
         }
@@ -405,11 +461,15 @@ impl ScrcpySession {
         .await
     }
     pub async fn screen_power(&self, on: bool) -> Result<()> {
-        self.send_input(vec![(
-            control::screen_power(if on { 2 } else { 0 }).to_vec(),
-            Duration::ZERO,
-        )])
-        .await
+        self.send_input(vec![(control::screen_power(on).to_vec(), Duration::ZERO)])
+            .await?;
+        self.requested_screen_power
+            .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        Ok(())
+    }
+    pub async fn rotate_device(&self) -> Result<()> {
+        self.send_input(vec![(control::rotate_device().to_vec(), Duration::ZERO)])
+            .await
     }
     pub async fn text(&self, value: &str) -> Result<()> {
         if value.len() > 4 * 1024 {
@@ -516,6 +576,11 @@ mod tests {
             codec: Codec::H264,
             capture: crate::session::options::SessionOptions::default().capture_settings(),
             size: Arc::new(RwLock::new((2, 2))),
+            encoded: Arc::new(super::super::encoded::EncodedHub::new(
+                2,
+                2,
+                frames.demand_notify(),
+            )),
             frames,
             input: Arc::new(Mutex::new(Some(sender))),
             server: Arc::new(Mutex::new(None)),
@@ -523,6 +588,7 @@ mod tests {
             alive: Arc::new(AtomicBool::new(true)),
             // No device or ADB resources were ever acquired by this mock.
             cleanup_started: Arc::new(AtomicBool::new(true)),
+            requested_screen_power: AtomicU8::new(0),
         })
     }
 
@@ -537,6 +603,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("before dispatch"));
+        assert!(error.is::<InputNotDispatched>());
         let (control, mut wire) = tokio::io::duplex(64);
         let writer = tokio::spawn(run_control_writer(
             control,
@@ -559,6 +626,66 @@ mod tests {
         );
         let metrics = frames.metrics_now();
         assert_eq!((metrics.input_batches, metrics.input_failures), (1, 1));
+        drop(reset_tx);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_tap_during_script_gesture_does_not_split_gesture_or_end_script() {
+        let frames = Arc::new(FrameHub::new());
+        let generation = frames.begin_script();
+        let (sender, receiver) = mpsc::channel(16);
+        let (reset_tx, reset_rx) = mpsc::channel(1);
+        let session = mock_input_session(sender, frames.clone());
+        let (control, mut wire) = tokio::io::duplex(256);
+        let writer = tokio::spawn(run_control_writer(
+            control,
+            receiver,
+            reset_rx,
+            session.alive.clone(),
+            frames.clone(),
+        ));
+        let script = session.clone();
+        let scope = ScriptInputScope {
+            generation,
+            video_epoch: Some(frames.demand_epoch()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let scripted =
+            tokio::spawn(
+                async move { scoped_script_input(scope, script.long_press(0, 0, 100)).await },
+            );
+
+        // The scripted finger is already down when the operator clicks.
+        let mut message = [0u8; 32];
+        tokio::time::timeout(Duration::from_secs(1), wire.read_exact(&mut message))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.as_slice(),
+            control::touch(control::TouchAction::Down, 0, 0, 2, 2)
+        );
+        let manual = session.clone();
+        let tapped = tokio::spawn(async move { manual.tap_in_frame(1, 1, (2, 2)).await });
+
+        // A human tap must never be inserted between the script's Down/Up.
+        for (action, x, y) in [
+            (control::TouchAction::Up, 0, 0),
+            (control::TouchAction::Down, 1, 1),
+            (control::TouchAction::Up, 1, 1),
+        ] {
+            tokio::time::timeout(Duration::from_secs(1), wire.read_exact(&mut message))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.as_slice(), control::touch(action, x, y, 2, 2));
+        }
+        scripted.await.unwrap().unwrap();
+        tapped.await.unwrap().unwrap();
+        assert!(frames.script_input_current(generation, None));
+        let metrics = frames.metrics_now();
+        assert_eq!((metrics.input_batches, metrics.input_failures), (2, 0));
         drop(reset_tx);
         writer.await.unwrap();
     }

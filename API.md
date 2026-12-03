@@ -1,6 +1,6 @@
-# Local API v1
+# Local API v2
 
-Default local base URL: `http://127.0.0.1:27180/api/v2`. Optional LAN template acquisition uses the hostname and token in `~/.config/scrcpyforge/network.json`; it does not expose the full control API.
+Default local base URL: `http://127.0.0.1:27180/api/v2`. Optional trusted-LAN Web console access uses the hostname and token in `~/.config/scrcpyforge/network.json`. It exposes the supported browser operations, not the unrestricted local integration API.
 
 All request and response bodies are JSON unless a route states otherwise.
 
@@ -35,19 +35,19 @@ listener requires `SCRCPYFORGE_AUTH_TOKEN` (at least 16 ASCII graphic bytes).
 Protect remote deployments with TLS, normally through a reverse proxy. Every
 non-public route, including WebSocket upgrades, requires the bearer token when
 configured. Local tokenless requests require a loopback Host and matching
-browser Origin. Health and the root UI remain public.
+browser Origin. Health and the root UI with its exact static assets remain public.
 
 ## Service
 
 ### `GET /health`
 
-Returns service state, crate version, and the effective template Web URL. The URL comes from the configured LAN hostname when enabled, otherwise the actual local listener.
+Returns service state, crate version, and the effective Web console URL. The URL comes from the configured LAN hostname when enabled, otherwise the actual local listener.
 
 ```json
 {"status":"ok","version":"0.1.0","web_url":"http://127.0.0.1:27180/"}
 ```
 
-LAN web mode restricts non-loopback clients to private/link-local TCP peers and the configured hostname. Only state, capabilities, frame acquisition and template region saving need the LAN bearer token; input, scripts and daemon shutdown are not exposed.
+LAN web mode restricts non-loopback clients to private/link-local TCP peers and the configured hostname. All non-public console routes require the configured LAN bearer token. Named script operations and typed browser control are available; raw Lua submission, unrestricted integration input and daemon shutdown remain outside the LAN allowlist.
 
 ### `GET /capabilities`
 
@@ -70,8 +70,10 @@ ROI matches and do not change the capture configuration.
 
 Returns one consistent snapshot for devices, running sessions, active script
 runs, and available named scripts. Session entries contain only stable state,
-including the current preview mode;
-rolling counters and frame identity are served by the aggregate `/metrics`
+including the current preview mode, decoded dimensions (`frame_width`,
+`frame_height`), `video_codec`, and `requested_screen_power` (the last command, not an Android
+physical-display acknowledgement). The root includes the default capture profile
+and saved per-device capture preferences. Rolling counters and frame identity are served by the aggregate `/metrics`
 endpoint. Desktop and browser clients should prefer these two aggregate
 endpoints over issuing one request per device during refresh. The response
 includes an `ETag`; send it as `If-None-Match` to receive `304 Not Modified`
@@ -311,6 +313,9 @@ are counted separately.
 
 ```json
 {
+  "source_packets":1200,
+  "source_fps":60.0,
+  "last_packet_age_ms":4.2,
   "decoded_frames":1200,
   "preview_frames":150,
   "script_frames":420,
@@ -360,8 +365,9 @@ Upgrades to WebSocket. Every binary message is one complete JPEG image. Frame
 frequency follows the preview mode/profile; slow clients may skip frames. The
 daemon limits preview and event WebSockets to 64 concurrent connections, uses
 a 5-second write timeout, and rejects event messages larger than 64 KiB or
-preview JPEGs larger than 8 MiB. The bundled browser page uses the still-frame
-route only while acquiring a template and does not keep preview WebSockets open.
+preview JPEGs larger than 8 MiB. The browser console uses H264 direct playback for compatible real-time
+views, conditional still-frame requests for other modes, and never alters
+this shared WebSocket preview mode.
 
 ### `POST /sessions/{serial}/regions`
 
@@ -386,6 +392,56 @@ components, symbolic-link parents, and symbolic-link outputs are rejected.
   "region":[100,200,300,260]
 }
 ```
+
+## Built-in Web console
+
+The following routes reuse the same service, stable device identities and
+session lifecycle. They are included in the trusted-LAN Web allowlist.
+
+- `GET /web/devices/{serial}/video.mp4?session_id=...`: authenticated H264
+  fragmented-MP4 stream, with an exact codec MIME type and session-ID header.
+  Waits for a natural IDR. Only a lone viewer without decoded-frame demand
+  may request a rate-limited reset; a new viewer does not restart a shared
+  stream or an active script. H264 uses scrcpy's native two-second keyframe
+  interval, with a byte- and packet-bounded bootstrap.
+  It has its own bounded subscription and does not lease the decoder. When
+  headers change or packets are dropped, the response ends so the browser
+  reconnects at a fresh keyframe or falls back to JPEG. Aggregate and
+  per-session metrics expose `direct_preview_clients` and
+  `direct_preview_bytes` (source payload published once, not summed over clients).
+  The browser separately measures actual delivered bytes.
+- `POST /web/devices/{serial}/control`: typed input into an existing session,
+  with `session_id` and `type`. Tap/swipe also require `frame_width` and
+  `frame_height`, matching the displayed image; swipe duration is 1–2000 ms.
+  Other types are `back`, `home`, `recent`, `rotate`, `text` (`value`)
+  and `screen_power` (`on`: boolean). Clicks, swipes, keys, text and display
+  power remain available during a running script; entire gestures share the
+  serialized control writer. Only rotation requires the script to be
+  stopped. No ADB fallback is performed. A request rejected before dispatch
+  returns HTTP 409 with code `input_not_dispatched`; it must not be replayed
+  automatically.
+- `POST /web/devices/{serial}/snapshot`: supply `session_id`; returns JPEG
+  with `X-ScrcpyForge-Snapshot-Id` and `X-ScrcpyForge-Session-Id`. The
+  server retains the corresponding original decoded frame for two minutes
+  (at most 8 snapshots and 96 MiB estimated frame storage globally).
+- `POST /web/devices/{serial}/region`: send the same geometry and coordinates
+  as `/sessions/{serial}/regions`, plus `snapshot_id` and relative PNG
+  `path`. Saves the exact frozen source; omitted `overwrite` is false,
+  and an existing file returns a conflict until explicitly replaced.
+- `DELETE /web/snapshots/{id}`: release an unused frozen frame early.
+- `GET /web/templates`: bounded PNG catalog, with relative paths, dimensions,
+  sizes and a truncation indicator. `GET /web/templates/image?path=...` reads
+  a template image. `DELETE /web/templates?path=...` removes that PNG.
+  Arbitrary paths, hidden files and symbolic links are rejected.
+- `GET /web/scripts/{name}`: reads the named script's capture-size declaration
+  without running it or returning its source.
+- `POST /web/default-capture-profile`: `{"profile":"eco"}` persists the
+  default for future sessions without a per-device preference. Does not
+  restart an existing session.
+- `GET /web/events`: bearer-authorized newline-delimited JSON stream of
+  existing daemon events. A blank line is a heartbeat, and an
+  `events_lagged` event signals a skipped backlog. No extra event producer
+  or persistent history is created when there are no connected consoles.
 
 ## Scripts
 

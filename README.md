@@ -16,10 +16,10 @@ clients use one versioned local REST/WebSocket API.
 - Optional cross-vendor GPU coarse template matching using wgpu and the native graphics driver, with measured CPU fallback and exact CPU refinement.
 - Ready devices retain their scrcpy session, with five-second previews by default.
   Idle suspends decoding while preserving the server and forwarded transport.
-- Desktop, template-capture browser page, CLI, and headless API workflows.
+- Desktop, full built-in Web console, CLI, and headless API workflows.
 - Per-device Lua automation with native template matching and input control.
 - Fixed device capture presets with latest-frame script processing and independent preview scheduling. Scripts may declare `-- @capture_size long_edge=1280` (or a short edge/native size) while retaining the selected preset's FPS and bitrate.
-- Real-time JPEG WebSocket preview, five-second preview, or preview disabled.
+- Real-time H264 Web passthrough with JPEG fallback, JPEG WebSocket preview, five-second preview, or preview disabled.
 - Portable runtime paths with no build-machine or device-specific settings.
 
 ## Requirements
@@ -52,9 +52,11 @@ cargo run -p forge-cli -- devices
 cargo run -p forge-desktop
 ```
 
-The daemon listens on `127.0.0.1:27180` by default. An explicitly configured
-The optional LAN template web mode is configured in `network.json` and uses its own token. A non-loopback full-control listener requires `SCRCPYFORGE_AUTH_TOKEN` and a TLS reverse proxy. The bundled browser page is limited
-to template acquisition. Device discovery groups verified transports by
+The daemon listens on `127.0.0.1:27180` by default. Open the root URL for the
+built-in Web console: device discovery and pairing, independent preview,
+manual controls and display power, named scripts, capture presets, frozen-frame
+templates, metrics, and events. Optional trusted-LAN access uses the hostname
+and token in `network.json`. Device discovery groups verified transports by
 physical identity and preserves the active session's route.
 
 ## Typical workflow
@@ -114,7 +116,7 @@ scrcpy startup screen power-on; recovery using an existing server is passive.
 | `SCRCPYFORGE_CV_THREADS` | host-dependent, max `4` by default | OpenCV matching thread budget. |
 | `SCRCPYFORGE_CV_BACKEND` | `auto` | Select CPU or GPU coarse correlation after a same-shape correctness and timing probe. `cpu` disables GPU probing; `gpu` is a diagnostic override that still checks correctness and falls back on errors. Does not change capture size or FPS. |
 | `SCRCPYFORGE_DECODE_THREADS` | host parallelism capped at `2` | FFmpeg decoder thread count per session. |
-| `SCRCPYFORGE_CAPTURE_PROFILE` | `eco` | Default fixed capture preset: `eco` (720p short edge/15 FPS/2 Mbps), `balanced` (960p short edge/30 FPS/4 Mbps), or `realtime` (native display/60 FPS/8 Mbps). The device aspect ratio determines the scrcpy long-edge limit at startup. Saved per-device choices take precedence over the default. |
+| `SCRCPYFORGE_CAPTURE_PROFILE` | `eco` | Default fixed capture preset: `eco` (720p short edge/15 FPS/2 Mbps), `balanced` (960p short edge/30 FPS/4 Mbps), or `realtime` (native display/60 FPS/8 Mbps). The device aspect ratio determines the scrcpy long-edge limit at startup. A saved Web default overrides this initial default; saved per-device choices take precedence over both. |
 | `SCRCPYFORGE_DECODE_THREAD_TYPE` | `slice` | FFmpeg threading mode (`slice`, `frame`, or `none`). |
 | `SCRCPYFORGE_HWDEC` | `auto` | On Linux, try VA-API and fall back to software. Accepts `auto`, `vaapi`, or `disabled`. |
 | `SCRCPYFORGE_VAAPI_DEVICE` | FFmpeg auto-detection | Optional DRM render-node path for VA-API. |
@@ -151,26 +153,55 @@ there is no separate script profile. Preview profiles remain independently confi
 frame dimensions, templates, and scene; no model-specific tuning is selected at
 compile time or runtime.
 
+## Web preview and settings
+
+Web real-time preview defaults to H264 passthrough: the existing Android
+encoder's access units are packaged as fragmented MP4 by libavformat and
+decoded by the browser's native Media Source Extensions player. It follows
+the actual capture cadence and bitrate; no server-side decode or JPEG encode
+is requested merely for this viewer. A bounded packet subscription and
+keyframe resynchronization prevent a slow viewer from stalling capture.
+Unsupported codecs/browsers or repeated playback failures automatically
+fall back to JPEG. Select a JPEG FPS explicitly for a lower viewing cadence;
+five-second preview also uses conditional JPEG. All preview requests stop
+when hidden, closed, or outside the device workspace. They do not change the
+shared PD preview settings. Manual taps, swipes, keys and text use the same
+serialized control writer while scripts run; rotation and capture-geometry
+changes still require a stopped script.
+
+A template selection retains one original decoded frame for up to two minutes
+and saves that same frame's PNG crop. Template browsing is lazy and paginated.
+The Web default capture profile is saved in `default-capture-profile.json` in
+the user data root; browser-only viewing preferences do not alter other clients.
+
 ## Documentation
 
-- [Local API v1](API.md)
+- [Local API v2](API.md)
 - [Lua API](LUA_API.md)
 - [Architecture](ARCHITECTURE.md)
 - [Performance validation](PERFORMANCE.md)
 
 ## Security
 
-The default control API listens on loopback. To enable LAN template acquisition,
+The default control API listens on loopback. For trusted-LAN Web console access,
 copy `network.example.json` to `~/.config/scrcpyforge/network.json`, set
 `lan.enabled`, the LAN DNS hostname, and a private token, then restrict the file
 to the current user (`chmod 600`). `SCRCPYFORGE_NETWORK_CONFIG` can select another
-file. LAN connections must come from private/link-local addresses and use the
-configured hostname; the web page prompts for the token. Only device state,
-frame acquisition and template saving are available over this LAN entry. The
-full control API remains local. Use a strong token and TLS for untrusted LANs;
-short tokens are rate-limited but are not a substitute for HTTPS. Omit or disable
-`lan` to keep loopback-only operation. A separately configured non-loopback
-control listener still requires a strong `SCRCPYFORGE_AUTH_TOKEN`.
+file. LAN connections must come from private/link-local TCP peers and use the
+configured hostname. The same configured token authorizes the console's device,
+preview, named-script, template and settings operations. Raw Lua source
+submission, unrestricted integration input and daemon shutdown are not exposed
+through the LAN Web allowlist. The browser keeps the token only in page memory.
+Short tokens are rate-limited; HTTP mode is for trusted LANs only. Do not expose
+a tokenless loopback API or the short-token console to the Internet. Use a strong
+token and TLS on untrusted networks. Omit or disable `lan` for loopback-only
+operation. An independently configured non-loopback integration API still
+requires a strong `SCRCPYFORGE_AUTH_TOKEN`.
+
+The built-in listener speaks HTTP, for example
+`http://<configured-hostname>:27180/`. It does not terminate TLS itself.
+If one browser cannot resolve the configured LAN name while another can,
+check that client's local DNS and proxy configuration first.
 
 ## License
 

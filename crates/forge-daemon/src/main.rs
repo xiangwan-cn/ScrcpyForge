@@ -31,6 +31,7 @@ mod capture_preferences;
 mod device_operations;
 mod network;
 mod script_capture;
+mod web;
 
 const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_SCRIPT_NAME_BYTES: usize = 128;
@@ -55,6 +56,7 @@ struct AppState {
     web_url: String,
     api_gate: Arc<Semaphore>,
     ws_gate: Arc<Semaphore>,
+    web_snapshots: Arc<web::Snapshots>,
 }
 #[derive(Default)]
 struct ScriptCatalog {
@@ -95,6 +97,10 @@ struct SessionStateSnapshot {
     script_generation: u64,
     preview_profile: forge_core::session::options::PreviewProfile,
     preview_mode: forge_core::session::options::PreviewMode,
+    frame_width: u32,
+    frame_height: u32,
+    video_codec: &'static str,
+    requested_screen_power: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -104,6 +110,8 @@ struct StateSnapshot {
     runs: Vec<ScriptRunStatus>,
     scripts: Vec<String>,
     script_catalog_available: bool,
+    default_capture_profile: forge_core::session::options::CaptureProfile,
+    capture_preferences: capture_preferences::Preferences,
 }
 
 #[derive(Serialize)]
@@ -226,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(
             hostname = access.hostname(),
             port = bind_addr.port(),
-            "LAN template web enabled"
+            "LAN web console enabled"
         );
     }
     let web_url = if let Some(access) = &lan_access {
@@ -244,6 +252,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let manager = DeviceManager::new();
     manager.set_capture_preferences(capture_preferences::load(&capture_preferences_path())?);
+    if let Some(profile) = capture_preferences::load_default(&default_capture_profile_path())? {
+        manager.set_default_capture_profile(profile);
+    }
     let app_state = AppState {
         manager,
         scripts: Default::default(),
@@ -259,6 +270,7 @@ async fn main() -> anyhow::Result<()> {
         web_url,
         api_gate: Arc::new(Semaphore::new(128)),
         ws_gate: Arc::new(Semaphore::new(64)),
+        web_snapshots: Default::default(),
     };
     spawn_polling(
         app_state.manager.clone(),
@@ -268,7 +280,7 @@ async fn main() -> anyhow::Result<()> {
     );
     spawn_script_reaper(app_state.clone());
     let app = Router::new()
-        .route("/", get(index))
+        .merge(web::routes())
         .route("/api/v2/health", get(health))
         .route("/api/v2/capabilities", get(capabilities))
         .route("/api/v2/shutdown", post(request_shutdown))
@@ -326,7 +338,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_rx))
+    .with_graceful_shutdown(shutdown_signal(shutdown_rx, app_state.shutdown.clone()))
     .await?;
     let active: Vec<_> = app_state
         .scripts
@@ -359,7 +371,7 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
                 return json_error(
                     StatusCode::FORBIDDEN,
                     "lan_web_only",
-                    "LAN access is limited to the configured template web interface",
+                    "LAN access is limited to the configured web console",
                 );
             }
             Some(access)
@@ -373,7 +385,11 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
         }
         _ => None,
     };
-    let public = matches!(request.uri().path(), "/" | "/api/v2/health");
+    let public = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && (request.uri().path() == "/api/v2/health"
+        || web::public_asset(request.uri().path()));
     if !public {
         let supplied = request
             .headers()
@@ -547,7 +563,10 @@ async fn ensure_sessions_for_devices(
         return;
     }
 
-    let options = match forge_core::session::options::SessionOptions::from_env() {
+    let options = match manager
+        .default_capture_profile()
+        .map(forge_core::session::options::SessionOptions::with_capture_profile)
+    {
         Ok(options) => options,
         Err(error) => {
             tracing::warn!(%error, "invalid automatic capture configuration");
@@ -670,7 +689,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
-            "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' blob: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            "default-src 'self'; connect-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     headers.insert(
@@ -749,7 +768,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         web_url: state.web_url,
     })
 }
-async fn capabilities() -> Json<serde_json::Value> {
+async fn capabilities(State(s): State<AppState>) -> Json<serde_json::Value> {
     use forge_core::session::options::CaptureProfile;
     let capture_profiles: BTreeMap<_, _> = [
         ("eco", CaptureProfile::Eco),
@@ -765,7 +784,7 @@ async fn capabilities() -> Json<serde_json::Value> {
         )
     })
     .collect();
-    let default_capture_profile = CaptureProfile::from_env().unwrap_or_default();
+    let default_capture_profile = s.manager.default_capture_profile().unwrap_or_default();
     let (short_edge, max_fps, bit_rate) = default_capture_profile.capture_defaults();
     Json(serde_json::json!({
         "api_version": 2,
@@ -776,7 +795,7 @@ async fn capabilities() -> Json<serde_json::Value> {
         "vision_api": ["find_candidates", "roi_rgb", "pixel_yuv"],
         "vision_acceleration": forge_core::cv::vision_acceleration(),
         "lua": "5.4",
-        "preview": ["websocket_jpeg", "five_seconds", "off"],
+        "preview": ["websocket_jpeg", "h264_fmp4", "five_seconds", "off"],
         "auto_session_start": true,
         "default_preview_mode": "five_seconds",
         "script_delivery": "latest_capture_frame",
@@ -796,32 +815,36 @@ async fn request_shutdown(State(s): State<AppState>) -> StatusCode {
     let _ = s.shutdown.send(());
     StatusCode::ACCEPTED
 }
-async fn index() -> impl IntoResponse {
-    axum::response::Html(include_str!("../web/index.html"))
-}
 async fn devices(State(s): State<AppState>) -> impl IntoResponse {
     Json(s.manager.devices().await)
 }
 async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let (devices, active_sessions) = s.manager.snapshot().await;
-    let mut session_snapshots = active_sessions
-        .into_iter()
-        .map(|(serial, session)| {
-            let (activity_state, script_active, script_generation, preview_profile, preview_mode) =
-                session.frames.stable_state_now();
-            SessionStateSnapshot {
-                serial,
-                device_id: session.device_id.clone(),
-                session_id: session.id,
-                capture: session.capture,
-                activity_state,
-                script_active,
-                script_generation,
-                preview_profile,
-                preview_mode,
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut session_snapshots = Vec::with_capacity(active_sessions.len());
+    for (serial, session) in active_sessions {
+        let (activity_state, script_active, script_generation, preview_profile, preview_mode) =
+            session.frames.stable_state_now();
+        let (frame_width, frame_height) = *session.size.read().await;
+        session_snapshots.push(SessionStateSnapshot {
+            serial,
+            device_id: session.device_id.clone(),
+            session_id: session.id,
+            capture: session.capture,
+            activity_state,
+            script_active,
+            script_generation,
+            preview_profile,
+            preview_mode,
+            frame_width,
+            frame_height,
+            video_codec: match session.codec {
+                forge_core::protocol::stream::Codec::H264 => "h264",
+                forge_core::protocol::stream::Codec::H265 => "h265",
+                forge_core::protocol::stream::Codec::Av1 => "av1",
+            },
+            requested_screen_power: session.requested_screen_power(),
+        });
+    }
     session_snapshots.sort_by(|a, b| a.serial.cmp(&b.serial));
     let mut scripts = s.scripts.lock().await;
     retain_script_runs(&mut scripts);
@@ -854,6 +877,8 @@ async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response
         runs,
         scripts,
         script_catalog_available,
+        default_capture_profile: s.manager.default_capture_profile()?,
+        capture_preferences: s.manager.capture_preferences(),
     };
     // The state representation contains only stable session fields. Rolling
     // FPS, frame sequence and cumulative counters are served by `/metrics` so
@@ -863,7 +888,7 @@ async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response
         return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, "private, no-cache")
             .body(Body::empty())
             .unwrap());
     }
@@ -871,14 +896,30 @@ async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "private, no-cache")
         .body(Body::from(body))
         .unwrap())
 }
+#[derive(Serialize)]
+struct SessionMetricsSnapshot {
+    #[serde(flatten)]
+    decoded: forge_core::session::frames::SessionMetrics,
+    direct_preview_clients: u64,
+    direct_preview_bytes: u64,
+}
+
+fn metrics_snapshot(session: &forge_core::session::ScrcpySession) -> SessionMetricsSnapshot {
+    SessionMetricsSnapshot {
+        decoded: session.frames.metrics_now(),
+        direct_preview_clients: session.encoded.viewers(),
+        direct_preview_bytes: session.encoded.published_bytes(),
+    }
+}
+
 async fn metrics(State(s): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let mut values = BTreeMap::new();
     for (_, session) in s.manager.sessions().await {
-        values.insert(session.device_id.clone(), session.frames.metrics_now());
+        values.insert(session.device_id.clone(), metrics_snapshot(&session));
     }
     Ok(Json(values))
 }
@@ -972,7 +1013,7 @@ async fn start_session(
         .or_else(|| s.manager.capture_preference(device.key()))
     {
         Some(profile) => profile,
-        None => forge_core::session::options::CaptureProfile::from_env()?,
+        None => s.manager.default_capture_profile()?,
     };
     if body
         .max_size
@@ -1129,7 +1170,9 @@ async fn list_sessions(State(s): State<AppState>) -> impl IntoResponse {
     Json(serials)
 }
 async fn start_all_sessions(State(s): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let options = forge_core::session::options::SessionOptions::from_env()?;
+    let options = forge_core::session::options::SessionOptions::with_capture_profile(
+        s.manager.default_capture_profile()?,
+    );
     {
         let devices = s.manager.devices().await;
         let mut blocked = s.session_autostart_blocked.lock().await;
@@ -1254,7 +1297,7 @@ async fn session_metrics(
         .session(&serial)
         .await
         .ok_or_else(|| ApiError::not_found("session not running"))?;
-    Ok(Json(session.frames.metrics_now()))
+    Ok(Json(metrics_snapshot(&session)))
 }
 async fn latest_frame(
     State(s): State<AppState>,
@@ -1275,7 +1318,7 @@ async fn latest_frame(
         return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, "private, no-cache")
             .header("x-scrcpyforge-frame-age-ms", &age_ms)
             .header("x-scrcpyforge-session-id", session.id.to_string())
             .body(Body::empty())
@@ -1293,7 +1336,7 @@ async fn latest_frame(
     }
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "private, no-cache")
         .header(header::ETAG, etag)
         .header("x-scrcpyforge-frame-age-ms", &age_ms)
         .header("x-scrcpyforge-session-id", session.id.to_string())
@@ -1399,17 +1442,29 @@ async fn save_region(
             "capture session changed; acquire a new frame before saving a region",
         ));
     }
-    if body.x1 >= body.x2 || body.y1 >= body.y2 {
-        return Err(ApiError::bad_request(
-            "region coordinates must form a non-empty rectangle",
+    let path = resolve_region_path(&body)?;
+    let _lease = session.frames.acquire_frame_request();
+    let frame = wait_for_latest_frame(&session).await?;
+    if (frame.width, frame.height) != (body.frame_width, body.frame_height) {
+        return Err(ApiError::conflict(
+            "capture dimensions changed; acquire a new frame before saving a region",
         ));
     }
+    let region = (body.x1, body.y1, body.x2, body.y2);
+    write_region_png(&session, &frame, &path, region, true, true).await?;
+    Ok(Json(
+        serde_json::json!({"path":path,"serial":serial,"region":[body.x1,body.y1,body.x2,body.y2]}),
+    ))
+}
+
+fn resolve_region_path(body: &RegionRequest) -> Result<PathBuf, ApiError> {
     let root = templates_dir();
-    let path = if let Some(value) = body.path.filter(|v| !v.trim().is_empty()) {
-        template_path(&root, &value)?
+    let path = if let Some(value) = body.path.as_deref().filter(|v| !v.trim().is_empty()) {
+        template_path(&root, value)?
     } else {
         let name = body
             .name
+            .as_deref()
             .ok_or_else(|| ApiError::bad_request("template name or path is required"))?;
         if name.is_empty()
             || !name
@@ -1420,21 +1475,50 @@ async fn save_region(
         }
         root.join(format!("{name}.png"))
     };
-    let path = ensure_png_path(&root, path)?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?
-    }
-    let _lease = session.frames.acquire_frame_request();
-    let frame = wait_for_latest_frame(&session).await?;
-    if (frame.width, frame.height) != (body.frame_width, body.frame_height) {
-        return Err(ApiError::conflict(
-            "capture dimensions changed; acquire a new frame before saving a region",
-        ));
-    }
-    if body.x2 > frame.width || body.y2 > frame.height {
+    ensure_png_path(&root, path)
+}
+
+async fn write_region_png(
+    session: &Arc<forge_core::session::ScrcpySession>,
+    frame: &Arc<forge_core::video::VideoFrame>,
+    path: &std::path::Path,
+    region: (u32, u32, u32, u32),
+    require_current_epoch: bool,
+    overwrite: bool,
+) -> Result<(), ApiError> {
+    let session = session.clone();
+    let frame = frame.clone();
+    let path = path.to_owned();
+    tokio::spawn(async move {
+        write_region_png_inner(
+            &session,
+            &frame,
+            &path,
+            region,
+            require_current_epoch,
+            overwrite,
+        )
+        .await
+    })
+    .await?
+}
+
+async fn write_region_png_inner(
+    session: &forge_core::session::ScrcpySession,
+    frame: &Arc<forge_core::video::VideoFrame>,
+    path: &std::path::Path,
+    region: (u32, u32, u32, u32),
+    require_current_epoch: bool,
+    overwrite: bool,
+) -> Result<(), ApiError> {
+    let (x1, y1, x2, y2) = region;
+    if x1 >= x2 || y1 >= y2 || x2 > frame.width || y2 > frame.height {
         return Err(ApiError::bad_request(
-            "region coordinates exceed the current frame dimensions",
+            "region coordinates must form a non-empty rectangle inside the frame",
         ));
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
     }
     // Write beside the destination and atomically rename. This prevents a
     // reader from observing a partial PNG and avoids following a destination
@@ -1446,8 +1530,7 @@ async fn save_region(
             .unwrap_or("template"),
         Uuid::new_v4()
     ));
-    let output_path = path.clone();
-    let region = (body.x1, body.y1, body.x2, body.y2);
+    let output_path = path.to_owned();
     let crop_target = crop_path.clone();
     let crop_frame = frame.clone();
     let crop_result = tokio::task::spawn_blocking(move || {
@@ -1469,19 +1552,31 @@ async fn save_region(
         let _ = tokio::fs::remove_file(&crop_path).await;
         return Err(error.into());
     }
-    if !session.frames.frame_is_current(&frame) {
+    if !session.is_alive() || (require_current_epoch && !session.frames.frame_is_current(frame)) {
         let _ = tokio::fs::remove_file(&crop_path).await;
         return Err(ApiError::conflict(
             "video stream changed; retry the region capture",
         ));
     }
-    if let Err(error) = tokio::fs::rename(&crop_path, &output_path).await {
+    if overwrite {
+        if let Err(error) = tokio::fs::rename(&crop_path, &output_path).await {
+            let _ = tokio::fs::remove_file(&crop_path).await;
+            return Err(error.into());
+        }
+    } else {
+        // Atomically publish only if the destination does not exist. Multiple
+        // browser clients cannot accidentally overwrite one another's template.
+        let result = tokio::fs::hard_link(&crop_path, &output_path).await;
         let _ = tokio::fs::remove_file(&crop_path).await;
-        return Err(error.into());
+        if let Err(error) = result {
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ApiError::conflict("template already exists; confirm replacement")
+            } else {
+                error.into()
+            });
+        }
     }
-    Ok(Json(
-        serde_json::json!({"path":path,"serial":serial,"region":[body.x1,body.y1,body.x2,body.y2]}),
-    ))
+    Ok(())
 }
 
 async fn wait_for_latest_frame(
@@ -1908,6 +2003,9 @@ fn user_data_root() -> PathBuf {
 fn capture_preferences_path() -> PathBuf {
     user_data_root().join("capture-profiles.json")
 }
+fn default_capture_profile_path() -> PathBuf {
+    user_data_root().join("default-capture-profile.json")
+}
 fn scripts_dir() -> PathBuf {
     data_dir("SCRCPYFORGE_SCRIPTS_DIR", "scripts")
 }
@@ -1937,6 +2035,10 @@ fn state_etag(snapshot: &StateSnapshot) -> String {
         session.capture.hash(&mut hasher);
         session.preview_profile.hash(&mut hasher);
         session.preview_mode.hash(&mut hasher);
+        session.frame_width.hash(&mut hasher);
+        session.frame_height.hash(&mut hasher);
+        session.video_codec.hash(&mut hasher);
+        session.requested_screen_power.hash(&mut hasher);
     }
     for run in &snapshot.runs {
         run.run_id.hash(&mut hasher);
@@ -1951,6 +2053,8 @@ fn state_etag(snapshot: &StateSnapshot) -> String {
     }
     snapshot.scripts.hash(&mut hasher);
     snapshot.script_catalog_available.hash(&mut hasher);
+    snapshot.default_capture_profile.hash(&mut hasher);
+    snapshot.capture_preferences.hash(&mut hasher);
     format!("\"state-{:016x}\"", hasher.finish())
 }
 
@@ -1987,7 +2091,7 @@ async fn start_script(s: &AppState, body: RunScriptRequest) -> Result<Uuid, ApiE
     tokio::spawn(async move { start_script_inner(&state, body).await }).await?
 }
 async fn start_script_inner(s: &AppState, body: RunScriptRequest) -> Result<Uuid, ApiError> {
-    use forge_core::session::options::{CaptureProfile, SessionOptions};
+    use forge_core::session::options::SessionOptions;
     let RunScriptRequest {
         serial,
         source,
@@ -2024,7 +2128,7 @@ async fn start_script_inner(s: &AppState, body: RunScriptRequest) -> Result<Uuid
         .or_else(|| s.manager.capture_preference(&device_id))
     {
         Some(profile) => profile,
-        None => CaptureProfile::from_env()?,
+        None => s.manager.default_capture_profile()?,
     };
     let options = SessionOptions::for_script(profile, capture_size)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -2245,8 +2349,14 @@ async fn event_socket(
         }
     }
 }
-async fn shutdown_signal(mut requested: tokio::sync::broadcast::Receiver<()>) {
-    tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=requested.recv()=>{} }
+async fn shutdown_signal(
+    mut requested: tokio::sync::broadcast::Receiver<()>,
+    notify: tokio::sync::broadcast::Sender<()>,
+) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => { let _ = notify.send(()); },
+        _ = requested.recv() => {},
+    }
 }
 
 struct ApiError {
@@ -2307,8 +2417,16 @@ impl ApiError {
 
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     fn from(value: E) -> Self {
+        let error: anyhow::Error = value.into();
+        if error.is::<forge_core::session::InputNotDispatched>() {
+            return Self {
+                error,
+                status: StatusCode::CONFLICT,
+                code: "input_not_dispatched",
+            };
+        }
         Self {
-            error: value.into(),
+            error,
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal_error",
         }

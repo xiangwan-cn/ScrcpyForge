@@ -26,6 +26,7 @@ pub struct DeviceManager {
     events: broadcast::Sender<ForgeEvent>,
     sessions: Arc<RwLock<HashMap<String, Arc<ScrcpySession>>>>,
     capture_preferences: Arc<std::sync::Mutex<BTreeMap<String, CaptureProfile>>>,
+    default_capture: Arc<std::sync::Mutex<Option<CaptureProfile>>>,
     start_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     // A scan can involve ADB plus an mDNS browse. Serialize all callers so a
     // button click cannot start a second expensive discovery while the
@@ -67,6 +68,7 @@ impl DeviceManager {
             events,
             sessions: Default::default(),
             capture_preferences: Default::default(),
+            default_capture: Default::default(),
             start_locks: Default::default(),
             scan_gate: Arc::new(Mutex::new(())),
             mdns_last_probe: Default::default(),
@@ -147,6 +149,17 @@ impl DeviceManager {
         self.open_session(target, options, false, true).await
     }
 
+    pub fn default_capture_profile(&self) -> Result<CaptureProfile> {
+        match *self.default_capture.lock().unwrap() {
+            Some(profile) => Ok(profile),
+            None => CaptureProfile::from_env(),
+        }
+    }
+
+    pub fn set_default_capture_profile(&self, profile: CaptureProfile) {
+        *self.default_capture.lock().unwrap() = Some(profile);
+    }
+
     pub fn capture_preference(&self, device_id: &str) -> Option<CaptureProfile> {
         self.capture_preferences
             .lock()
@@ -198,7 +211,10 @@ impl DeviceManager {
             // per-device lock as a manual capture switch. A queued auto-start
             // can therefore never resurrect an earlier capture geometry.
             if prefer {
-                if let Some(profile) = self.capture_preference(&key) {
+                if let Some(profile) = self
+                    .capture_preference(&key)
+                    .or(*self.default_capture.lock().unwrap())
+                {
                     options = SessionOptions::with_capture_profile(profile);
                 }
             }

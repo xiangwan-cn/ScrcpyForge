@@ -1113,6 +1113,7 @@ dependencies = [
  "anyhow",
  "axum",
  "forge-core",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",

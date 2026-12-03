@@ -2,7 +2,8 @@ const INJECT_KEYCODE: u8 = 0;
 const INJECT_TEXT: u8 = 1;
 const INJECT_TOUCH: u8 = 2;
 const BACK_OR_SCREEN_ON: u8 = 4;
-const SET_SCREEN_POWER_MODE: u8 = 10;
+const SET_DISPLAY_POWER: u8 = 10;
+const ROTATE_DEVICE: u8 = 11;
 // scrcpy v5.x TYPE_RESET_VIDEO is a one-byte, payload-free control message.
 const RESET_VIDEO: u8 = 17;
 
@@ -65,8 +66,12 @@ pub fn touch_pointer(
 pub fn back_or_screen_on(action: u8) -> [u8; 2] {
     [BACK_OR_SCREEN_ON, action]
 }
-pub fn screen_power(mode: u8) -> [u8; 2] {
-    [SET_SCREEN_POWER_MODE, mode]
+pub fn screen_power(on: bool) -> [u8; 2] {
+    [SET_DISPLAY_POWER, u8::from(on)]
+}
+
+pub fn rotate_device() -> [u8; 1] {
+    [ROTATE_DEVICE]
 }
 
 pub fn reset_video() -> [u8; 1] {
@@ -82,5 +87,8 @@ mod tests {
         assert_eq!(touch(TouchAction::Down, 1, 2, 1080, 2400).len(), 32);
         assert_eq!(text("中").len(), 8);
         assert_eq!(reset_video(), [17]);
+        assert_eq!(screen_power(false), [10, 0]);
+        assert_eq!(screen_power(true), [10, 1]);
+        assert_eq!(rotate_device(), [11]);
     }
 }
