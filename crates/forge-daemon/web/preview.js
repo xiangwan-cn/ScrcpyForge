@@ -47,6 +47,7 @@ export class Preview {
   get frame() { return this.#direct?.frame || this.#frame; }
   get surface() { return this.#direct?.element || this.#canvas; }
   get transport() { return this.#transport; }
+  get directPreviewId() { return this.#direct?.previewId || ''; }
   get fallbackReason() { return this.#fallbackReason; }
   get frozen() { return this.#frozen; }
   get status() { return this.#direct?.status || this.#state; }
@@ -298,7 +299,8 @@ export class Preview {
         if (!current()) { disposeImage(image); return; }
         const width = image.width || image.naturalWidth, height = image.height || image.naturalHeight;
         const old = this.#frame?.image;
-        this.#frame = {image, width, height, id: context.id, sessionId: context.sessionId};
+        this.#frame = {image, width, height, id: context.id, sessionId: context.sessionId,
+          frameSeq: result.headers.get('x-scrcpyforge-frame-seq') || ''};
         this.#etag = result.headers.get('etag') || '';
         this.#samples.push({time: performance.now(), bytes: result.data.size});
         disposeImage(old);

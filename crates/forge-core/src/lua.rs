@@ -16,6 +16,7 @@ use crate::{
     adb::Adb,
     session::{
         input::{scoped_script_input, ScriptInputScope},
+        match_overlay::MatchCollector,
         ScrcpySession,
     },
     video::VideoFrame,
@@ -297,7 +298,8 @@ pub fn run_frames(
                 .get("on_frame")
                 .map_err(|_| anyhow::anyhow!("Lua script must define on_frame(frame)"))?;
             let current = Arc::new(std::sync::RwLock::new(None));
-            let table = create_frame_table(&lua, current.clone(), frame_root)?;
+            let matches = Arc::new(MatchCollector::new(session.frames.clone(), generation));
+            let table = create_frame_table(&lua, current.clone(), frame_root, matches.clone())?;
             let mut first = true;
             let mut last_frame_seq = None;
             loop {
@@ -360,7 +362,9 @@ pub fn run_frames(
                 *progress_out.lock().unwrap() = started;
                 *deadline.lock().unwrap() = Some(started + Duration::from_secs(5));
                 processing_out.store(true, Ordering::Relaxed);
+                matches.begin();
                 let callback_result = callback.call::<()>(table.clone());
+                matches.finish(&frame);
                 processing_out.store(false, Ordering::Relaxed);
                 *deadline.lock().unwrap() = None;
                 *progress_out.lock().unwrap() = Instant::now();
@@ -580,6 +584,7 @@ fn create_frame_table(
     lua: &Lua,
     current: CurrentFrame,
     script_dir: Option<PathBuf>,
+    matches: Arc<MatchCollector>,
 ) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set(
@@ -604,6 +609,7 @@ fn create_frame_table(
     ] {
         let c = current.clone();
         let root = script_dir.clone();
+        let matches = matches.clone();
         table.set(
             name,
             lua.create_function(
@@ -619,6 +625,7 @@ fn create_frame_table(
                         _ => crate::cv::find(&f, &path, threshold, roi),
                     }
                     .map_err(LuaError::external)?;
+                    matches.record(&f, threshold, found.as_slice());
                     found.map(|m| match_table(lua, &m)).transpose()
                 },
             )?,
@@ -629,6 +636,7 @@ fn create_frame_table(
         lua.create_function({
             let c = current.clone();
             let root = script_dir.clone();
+            let matches = matches.clone();
             move |lua, (_, paths, threshold, roi): (Table, Table, Option<f32>, Option<Table>)| {
                 let f = current_frame(&c)?;
                 let mut values = Vec::new();
@@ -640,9 +648,18 @@ fn create_frame_table(
                     }
                     values.push(frame_asset_path(&root, &value?)?);
                 }
-                match crate::cv::find_first(&f, &values, threshold.unwrap_or(0.8), parse_roi(roi)?)
-                    .map_err(LuaError::external)?
-                {
+                let threshold = threshold.unwrap_or(0.8);
+                let found = crate::cv::find_first(&f, &values, threshold, parse_roi(roi)?)
+                    .map_err(LuaError::external)?;
+                matches.record(
+                    &f,
+                    threshold,
+                    found
+                        .as_ref()
+                        .map(|(_, m)| std::slice::from_ref(m))
+                        .unwrap_or(&[]),
+                );
+                match found {
                     Some((index, m)) => {
                         let result = match_table(lua, &m)?;
                         result.set("index", index + 1)?;
@@ -658,6 +675,7 @@ fn create_frame_table(
         lua.create_function({
             let c = current.clone();
             let root = script_dir.clone();
+            let matches = matches.clone();
             move |lua, (_, paths, threshold, roi): (Table, Table, Option<f32>, Option<Table>)| {
                 let f = current_frame(&c)?;
                 let mut values = Vec::new();
@@ -669,13 +687,10 @@ fn create_frame_table(
                     }
                     values.push(frame_asset_path(&root, &value?)?);
                 }
-                let found = crate::cv::find_candidates(
-                    &f,
-                    &values,
-                    threshold.unwrap_or(0.8),
-                    parse_roi(roi)?,
-                )
-                .map_err(LuaError::external)?;
+                let threshold = threshold.unwrap_or(0.8);
+                let found = crate::cv::find_candidates(&f, &values, threshold, parse_roi(roi)?)
+                    .map_err(LuaError::external)?;
+                matches.record(&f, threshold, &found);
                 let list = lua.create_table()?;
                 for (position, item) in found.iter().enumerate() {
                     let result = match_table(lua, item)?;
@@ -694,13 +709,15 @@ fn create_frame_table(
         lua.create_function({
             let c = current.clone();
             let root = script_dir.clone();
+            let matches = matches.clone();
             move |lua, (_, path, threshold, roi): (Table, String, Option<f32>, Option<Table>)| {
                 let f = current_frame(&c)?;
                 let path = frame_asset_path(&root, &path)?;
-                crate::cv::find_multiscale(&f, &path, threshold.unwrap_or(0.8), parse_roi(roi)?)
-                    .map_err(LuaError::external)?
-                    .map(|m| match_table(lua, &m))
-                    .transpose()
+                let threshold = threshold.unwrap_or(0.8);
+                let found = crate::cv::find_multiscale(&f, &path, threshold, parse_roi(roi)?)
+                    .map_err(LuaError::external)?;
+                matches.record(&f, threshold, found.as_slice());
+                found.map(|m| match_table(lua, &m)).transpose()
             }
         })?,
     )?;
@@ -709,12 +726,14 @@ fn create_frame_table(
         lua.create_function({
             let c = current.clone();
             let root = script_dir.clone();
+            let matches = matches.clone();
             move |lua, (_, path, threshold, roi): (Table, String, Option<f32>, Option<Table>)| {
                 let f = current_frame(&c)?;
                 let path = frame_asset_path(&root, &path)?;
-                let found =
-                    crate::cv::find_all(&f, &path, threshold.unwrap_or(0.8), parse_roi(roi)?)
-                        .map_err(LuaError::external)?;
+                let threshold = threshold.unwrap_or(0.8);
+                let found = crate::cv::find_all(&f, &path, threshold, parse_roi(roi)?)
+                    .map_err(LuaError::external)?;
+                matches.record(&f, threshold, &found);
                 let list = lua.create_table()?;
                 for (i, m) in found.iter().enumerate() {
                     list.set(i + 1, match_table(lua, m)?)?

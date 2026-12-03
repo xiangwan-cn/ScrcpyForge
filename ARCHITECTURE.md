@@ -145,6 +145,14 @@ cache covers the supported capture rates within its byte budget. A browser
 joining a shared stream waits for a natural keyframe; browser demand alone
 does not reset an active decoded stream. Browser playback counters are
 sampled on a low-frequency timer only while direct preview is active.
+The optional Web match-box overlay observes successful results already returned
+by the Lua template matching APIs. Per-session latest-only diagnostics are
+bounded and independent of the shared PD event channel. The JPEG frame sequence
+or the actual per-response MP4 presentation timeline identifies the displayed
+frame. A recent positive result may briefly remain as an explicitly dashed,
+historical box; a subsequent real failed scan clears it. Unmapped results
+update diagnostic status only. Closing the overlay
+releases both subscriptions without changing capture or script demand.
 Other preview modes and unsupported direct playback use conditional latest
 JPEGs with at most one in flight; no change is made to the shared session
 preview mode. Browser controls carry a session ID and displayed geometry, and

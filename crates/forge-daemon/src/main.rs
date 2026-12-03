@@ -57,6 +57,7 @@ struct AppState {
     api_gate: Arc<Semaphore>,
     ws_gate: Arc<Semaphore>,
     web_snapshots: Arc<web::Snapshots>,
+    preview_timelines: Arc<web::PreviewTimelines>,
 }
 #[derive(Default)]
 struct ScriptCatalog {
@@ -271,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
         api_gate: Arc::new(Semaphore::new(128)),
         ws_gate: Arc::new(Semaphore::new(64)),
         web_snapshots: Default::default(),
+        preview_timelines: Default::default(),
     };
     spawn_polling(
         app_state.manager.clone(),
@@ -906,6 +908,7 @@ struct SessionMetricsSnapshot {
     decoded: forge_core::session::frames::SessionMetrics,
     direct_preview_clients: u64,
     direct_preview_bytes: u64,
+    match_overlay_clients: usize,
 }
 
 fn metrics_snapshot(session: &forge_core::session::ScrcpySession) -> SessionMetricsSnapshot {
@@ -913,6 +916,7 @@ fn metrics_snapshot(session: &forge_core::session::ScrcpySession) -> SessionMetr
         decoded: session.frames.metrics_now(),
         direct_preview_clients: session.encoded.viewers(),
         direct_preview_bytes: session.encoded.published_bytes(),
+        match_overlay_clients: session.frames.match_overlay.viewer_count(),
     }
 }
 
@@ -1314,12 +1318,14 @@ async fn latest_frame(
     let frame = wait_for_latest_frame(&session).await?;
     let etag = frame_etag(session.id, frame.frame_seq);
     let age_ms = (frame.age_ms().max(0.0) as u64).to_string();
+    let frame_seq = frame.frame_seq.to_string();
     if matches_etag(&headers, &etag) {
         return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
             .header(header::CACHE_CONTROL, "private, no-cache")
             .header("x-scrcpyforge-frame-age-ms", &age_ms)
+            .header("x-scrcpyforge-frame-seq", &frame_seq)
             .header("x-scrcpyforge-session-id", session.id.to_string())
             .body(Body::empty())
             .unwrap());
@@ -1339,6 +1345,7 @@ async fn latest_frame(
         .header(header::CACHE_CONTROL, "private, no-cache")
         .header(header::ETAG, etag)
         .header("x-scrcpyforge-frame-age-ms", &age_ms)
+        .header("x-scrcpyforge-frame-seq", &frame_seq)
         .header("x-scrcpyforge-session-id", session.id.to_string())
         .body(Body::from(jpg))
         .unwrap())

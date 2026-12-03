@@ -256,6 +256,12 @@ impl H264Mp4Muxer {
         format!("video/mp4; codecs=\"{}\"", self.config.codec)
     }
 
+    /// Presentation time of the next emitted access unit, on this muxer's
+    /// existing normalized timeline. Used only for Web diagnostics.
+    pub fn next_time_us(&self) -> i64 {
+        self.next_time
+    }
+
     /// Return a fragment immediately, including for a lone/static IDR. The
     /// observed packet cadence informs sample duration, but long static gaps
     /// must not create timeline holes that stall a low-latency MSE player.

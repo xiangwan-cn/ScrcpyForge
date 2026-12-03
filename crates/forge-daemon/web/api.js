@@ -78,8 +78,8 @@ export class ApiClient {
     return response;
   }
 
-  async events(signal, callback) {
-    const response = await this.openStream('/web/events', signal);
+  async events(signal, callback, path = '/web/events') {
+    const response = await this.openStream(path, signal);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';

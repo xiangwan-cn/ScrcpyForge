@@ -443,6 +443,11 @@ impl FfmpegDecoder {
             {
                 bail!("decoder returned oversized hardware surface");
             }
+            // The decoded AVFrame owns the source timestamp. A hardware
+            // surface transfer populates pixels, not necessarily AVFrame
+            // properties. Read the timestamp before replacing that frame
+            // with the downloaded/normalized CPU image.
+            let presentation_time_us = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
             let mut downloaded = frame::Video::empty();
             let decoded = if decoded.format() == Pixel::VAAPI {
                 self.hardware_frames = self.hardware_frames.saturating_add(1);
@@ -502,7 +507,7 @@ impl FfmpegDecoder {
                 size.0,
                 size.1,
                 packed,
-                decoded.pts().unwrap_or(0),
+                presentation_time_us,
             ));
         }
         Ok(frames)
@@ -643,13 +648,15 @@ mod tests {
         let mut reference = None;
         for hardware in [false, true] {
             let mut decoder = FfmpegDecoder::open(Codec::H264, 128, 128, hardware).unwrap();
-            let frames = decoder.decode(&packet, 0).unwrap();
+            let source_pts = 1_234_567;
+            let frames = decoder.decode(&packet, source_pts).unwrap();
             assert_eq!(
                 decoder.hardware, hardware,
                 "hardware decoding unexpectedly fell back"
             );
             assert!(!frames.is_empty());
             assert_eq!(decoder.hardware_frames > 0, hardware);
+            assert_eq!(frames[0].presentation_time_us, source_pts);
             assert_eq!((frames[0].width, frames[0].height), (128, 128));
             assert_eq!(frames[0].rgb().unwrap().len(), 128 * 128 * 3);
             let rgb = frames[0].rgb().unwrap();

@@ -933,6 +933,52 @@ label.field-label {
   user-select:none;
 }
 
+.match-overlay {
+  position:absolute;
+  left:50%;
+  top:50%;
+  transform:translate(-50%,-50%);
+  pointer-events:none;
+  z-index:1;
+  overflow:hidden;
+}
+
+.match-overlay rect {
+  fill:none;
+  stroke:#59f5a6;
+  stroke-width:2px;
+  vector-effect:non-scaling-stroke;
+}
+
+.match-overlay text {
+  fill:#adffca;
+  stroke:#092016;
+  stroke-width:2px;
+  paint-order:stroke;
+  dominant-baseline:hanging;
+  font-weight:700;
+}
+
+/* A recent diagnostic is not a claim about the currently displayed frame. */
+.match-overlay.recent rect {
+  stroke:#f6ca81;
+  stroke-dasharray:6 4;
+}
+.match-overlay.recent text {
+  fill:#ffe5af;
+}
+.match-overlay-status {
+  font-size:11px;
+  color:#a7c4c7;
+  text-align:center;
+}
+
+.match-toggle[aria-pressed="true"] {
+  color:#adffca;
+  background:#26544877;
+  border-color:#4b9571;
+}
+
 .stage-empty {
   display:grid;
   justify-items:center;

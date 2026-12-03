@@ -1,5 +1,8 @@
 //! Demand state, frame ownership, and the latest-only consumer slots.
-use super::options::{PreviewMode, PreviewProfile};
+use super::{
+    match_overlay::{MatchOverlayHub, MatchSnapshot},
+    options::{PreviewMode, PreviewProfile},
+};
 use crate::video::VideoFrame;
 use serde::Serialize;
 use std::{
@@ -26,6 +29,7 @@ pub enum SessionActivityState {
 const IDLE_GRACE: Duration = Duration::from_secs(10);
 const SNAPSHOT_IDLE_GRACE: Duration = Duration::from_secs(1);
 pub struct FrameHub {
+    pub match_overlay: Arc<MatchOverlayHub>,
     latest: watch::Sender<Option<Arc<VideoFrame>>>,
     preview: broadcast::Sender<Arc<VideoFrame>>,
     // These are deliberately short synchronous locks. `publish()` runs on
@@ -102,6 +106,7 @@ impl FrameHub {
         let (latest, _) = watch::channel(None);
         let (preview, _) = broadcast::channel(2);
         Self {
+            match_overlay: Default::default(),
             latest,
             preview,
             // A session can remain connected without an active preview
@@ -198,6 +203,7 @@ impl FrameHub {
             .wrapping_add(1);
         let mut slot = self.script.lock().unwrap();
         self.latest.send_replace(None);
+        self.match_overlay.clear();
         if slot.pending_seq.take().is_some() {
             self.script_dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -358,6 +364,7 @@ impl FrameHub {
     }
     pub fn begin_script(&self) -> u64 {
         let mut slot = self.script.lock().unwrap();
+        self.match_overlay.clear();
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.sender = None;
         slot.pending_seq = None;
@@ -411,6 +418,7 @@ impl FrameHub {
     }
     pub fn detach_script_now(&self) {
         let mut slot = self.script.lock().unwrap();
+        self.match_overlay.clear();
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.sender = None;
         slot.pending_seq = None;
@@ -424,6 +432,7 @@ impl FrameHub {
         if slot.generation != generation {
             return false;
         }
+        self.match_overlay.clear();
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.sender = None;
         slot.pending_seq = None;
@@ -441,6 +450,26 @@ impl FrameHub {
             }
             self.script_published.fetch_add(1, Ordering::Relaxed);
             sender.send_replace(Some(frame));
+        }
+    }
+
+    pub(crate) fn publish_match_overlay(&self, snapshot: MatchSnapshot) {
+        if !self.match_overlay.watched() {
+            return;
+        }
+        let slot = self.script.lock().unwrap();
+        if slot.active
+            && slot.generation == snapshot.generation
+            && self.demand_epoch() == snapshot.video_epoch
+        {
+            self.match_overlay.publish(snapshot);
+        }
+    }
+
+    pub(crate) fn clear_match_overlay_frame(&self, generation: u64, frame: &VideoFrame) {
+        let slot = self.script.lock().unwrap();
+        if slot.active && slot.generation == generation && self.frame_is_current(frame) {
+            self.match_overlay.clear_scan(generation, frame);
         }
     }
 

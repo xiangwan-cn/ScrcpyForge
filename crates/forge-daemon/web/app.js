@@ -32,6 +32,7 @@ const s = {
   previewChoices: new Map(), scriptChoices: new Map(), scriptDetails: new Map(),
   previewStats: {fps: 0, mbps: 0}, previewActive: false, frameInfo: null,
   previewTransport: 'jpeg', previewFallback: '',
+  showMatches: false,
   templateMode: false, snapshotLoading: false,
   templates: [], templateLoading: false, templateTruncated: false, searchTemplates: '', templatePage: 0,
 };
@@ -133,6 +134,7 @@ function loginView(message = '', pending = false) {
   s.focused = false;
   s.busy = '';
   s.controlBusy = false;
+  s.showMatches = false;
   s.draftSettings = null;
   s.searchTemplates = '';
   s.templatePage = 0;
@@ -582,6 +584,10 @@ const handlers = {
   },
   focus: () => { s.focused = !s.focused; render(true); },
   'refresh-frame': () => workspace.refresh(),
+  'toggle-matches': () => {
+    s.showMatches = !s.showMatches;
+    workspace.refreshOverlay();
+  },
   'capture-profile': (b, d) => {
     if (!able(s, d) || d.running || b.dataset.value === d.profile && d.session) return;
     workspace.cancelSelection();

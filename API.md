@@ -410,6 +410,11 @@ session lifecycle. They are included in the trusted-LAN Web allowlist.
   per-session metrics expose `direct_preview_clients` and
   `direct_preview_bytes` (source payload published once, not summed over clients).
   The browser separately measures actual delivered bytes.
+- The authenticated Web-only match overlay is an opt-in, read-only diagnostic
+  stream for an existing capture session. It uses the direct response's
+  preview identity (or the JPEG frame sequence). It never starts recognition
+  or input, changes capture demand, or includes image/template contents.
+  The metrics field `match_overlay_clients` reports current subscriptions.
 - `POST /web/devices/{serial}/control`: typed input into an existing session,
   with `session_id` and `type`. Tap/swipe also require `frame_width` and
   `frame_height`, matching the displayed image; swipe duration is 1–2000 ms.

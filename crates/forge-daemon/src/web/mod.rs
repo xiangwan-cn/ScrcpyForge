@@ -18,8 +18,10 @@ use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 mod control;
+mod match_overlay;
 mod templates;
 mod video;
+pub(crate) use match_overlay::PreviewTimelines;
 pub(crate) use templates::Snapshots;
 
 // Exact assets, also used by the LAN allowlist and public page bootstrap.
@@ -47,6 +49,7 @@ assets! {
     "/web/preview.js" => ("text/javascript; charset=utf-8", "preview.js"),
     "/web/preview_stats.js" => ("text/javascript; charset=utf-8", "preview_stats.js"),
     "/web/direct_preview.js" => ("text/javascript; charset=utf-8", "direct_preview.js"),
+    "/web/match_overlay.js" => ("text/javascript; charset=utf-8", "match_overlay.js"),
     "/web/workspace.js" => ("text/javascript; charset=utf-8", "workspace.js"),
     "/web/gallery.js" => ("text/javascript; charset=utf-8", "gallery.js"),
 }
@@ -57,6 +60,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/v2/web/devices/{serial}/video.mp4",
             get(video::direct_video),
+        )
+        .route(
+            "/api/v2/web/devices/{serial}/matches",
+            get(match_overlay::stream),
         )
         .route(
             "/api/v2/web/default-capture-profile",

@@ -207,7 +207,7 @@ pub(crate) fn web_route_allowed(method: &Method, path: &str) -> bool {
         }
         ["", "api", "v2", "web", "devices", serial, action] => {
             !serial.is_empty()
-                && ((*action == "video.mp4" && *method == Method::GET)
+                && ((matches!(*action, "video.mp4" | "matches") && *method == Method::GET)
                     || (*method == Method::POST
                         && matches!(*action, "control" | "snapshot" | "region")))
         }
@@ -263,7 +263,9 @@ mod tests {
             "/web/app.css",
             "/web/app.js",
             "/web/direct_preview.js",
+            "/web/match_overlay.js",
             "/api/v2/web/devices/device/video.mp4",
+            "/api/v2/web/devices/device/matches",
             "/api/v2/state",
             "/api/v2/web/events",
             "/api/v2/web/templates",
@@ -273,6 +275,10 @@ mod tests {
         ] {
             assert!(web_route_allowed(&Method::GET, path), "{path}");
         }
+        assert!(!web_route_allowed(
+            &Method::POST,
+            "/api/v2/web/devices/device/matches"
+        ));
         for path in [
             "/api/v2/devices/pair",
             "/api/v2/devices/connect",

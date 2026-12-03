@@ -21,6 +21,7 @@ use tokio::{
 pub mod encoded;
 pub mod frames;
 pub(crate) mod input;
+pub mod match_overlay;
 pub use input::InputNotDispatched;
 pub mod options;
 mod transport;

@@ -1,5 +1,6 @@
 //! Authenticated fragmented-MP4 preview. The source is the already encoded
 //! scrcpy H264 stream, not FrameHub's decoded frames or a second encoder.
+use super::match_overlay::PreviewTimeline;
 use crate::{validate_serial, ApiError, AppState};
 use axum::{
     body::{Body, Bytes},
@@ -76,6 +77,7 @@ struct DirectStream {
     width: u32,
     height: u32,
     prefix: VecDeque<Bytes>,
+    timeline: Arc<PreviewTimeline>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -107,8 +109,16 @@ impl DirectStream {
             {
                 return None;
             }
+            let media_time = self.mux.next_time_us();
             match self.mux.push(&frame.data, frame.pts_us, frame.keyframe) {
-                Ok(fragment) if !fragment.is_empty() => return Some(fragment),
+                Ok(fragment) if !fragment.is_empty() => {
+                    self.timeline.record(
+                        frame.pts_us,
+                        self.session.frames.demand_epoch(),
+                        media_time,
+                    );
+                    return Some(fragment);
+                }
                 Ok(_) => continue,
                 Err(error) => {
                     tracing::debug!(%error, "direct video remux stopped");
@@ -116,6 +126,12 @@ impl DirectStream {
                 }
             }
         }
+    }
+}
+
+impl Drop for DirectStream {
+    fn drop(&mut self) {
+        self.timeline.close();
     }
 }
 
@@ -162,6 +178,8 @@ pub(super) async fn direct_video(
         ApiError::bad_request("H264 stream cannot be packaged; use JPEG")
     })?;
     let mime = mux.mime_type();
+    let timeline = s.preview_timelines.register(session.id);
+    let preview_id = timeline.id;
     let stream = DirectStream {
         subscription,
         session: session.clone(),
@@ -174,6 +192,7 @@ pub(super) async fn direct_video(
             .into_iter()
             .filter(|data| !data.is_empty())
             .collect(),
+        timeline,
         _permit: permit,
     };
     Ok(Response::builder()
@@ -181,6 +200,7 @@ pub(super) async fn direct_video(
         .header(header::CACHE_CONTROL, "private, no-store")
         .header("x-accel-buffering", "no")
         .header("x-scrcpyforge-session-id", session.id.to_string())
+        .header("x-scrcpyforge-preview-id", preview_id.to_string())
         .body(Body::from_stream(futures_util::stream::unfold(
             stream,
             |mut stream| async move {

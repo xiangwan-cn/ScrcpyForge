@@ -2,6 +2,7 @@
 // and short-lived frozen frames for exact template selection.
 import {api, errorMessage, webDevicePath} from './api.js';
 import {Preview, bounds, surfacePoint, fitSurface, decodeImage, disposeImage} from './preview.js';
+import {MatchOverlay} from './match_overlay.js';
 import {$, able, device, previewChoice, targetFPS, updateLive} from './views.js';
 
 export class Workspace {
@@ -21,6 +22,7 @@ export class Workspace {
   constructor(state, callbacks) {
     this.s = state;
     this.cb = callbacks;
+    this.matchOverlay = new MatchOverlay(() => this.cb.authExpired());
     this.preview = new Preview(() => this.#display(), error => {
       if (error.status === 401) this.cb.authExpired();
     });
@@ -81,6 +83,39 @@ export class Workspace {
 
   refresh() { this.preview.refresh(); }
   refreshStats() { this.#display(true); }
+  refreshOverlay() { this.#syncMatchOverlay(); }
+
+  #syncMatchOverlay() {
+    const s = this.s, d = device(s), frame = this.preview.frame;
+    const surface = this.preview.surface, layer = $('matchOverlay');
+    const direct = this.preview.transport === 'h264';
+    const supported = !direct || !surface ||
+      typeof surface.requestVideoFrameCallback === 'function';
+    const available = s.authorized && s.connected && !document.hidden &&
+      s.view === 'devices' && s.previewActive && !s.templateMode &&
+      d?.running && d.session && supported;
+    const toggle = $('matchOverlayToggle');
+    if (toggle) {
+      if (toggle.disabled !== !available) toggle.disabled = !available;
+      const pressed = String(!!s.showMatches);
+      const label = s.showMatches ? '匹配框：开' : '匹配框：关';
+      if (toggle.getAttribute('aria-pressed') !== pressed) toggle.setAttribute('aria-pressed', pressed);
+      if (toggle.textContent !== label) toggle.textContent = label;
+      const title = supported ? '仅显示脚本已有的成功模板匹配结果' :
+        '当前浏览器不支持直传画面同步，可选择 JPEG 预览';
+      if (toggle.title !== title) toggle.title = title;
+    }
+    if (!available || !s.showMatches || !frame || !layer || !surface ||
+        this.preview.status !== 'ready' || frame.sessionId !== d.session.session_id) {
+      this.matchOverlay.stop();
+      return;
+    }
+    this.matchOverlay.configure({
+      id: d.id, sessionId: d.session.session_id, generation: d.session.script_generation,
+      direct, previewId: this.preview.directPreviewId, frameSeq: frame.frameSeq,
+      width: frame.width, height: frame.height, surface, layer, status: $('matchOverlayStatus'),
+    });
+  }
 
   #fit(force = false) {
     const frame = this.preview.frame, stage = $('screenStage'), surface = this.preview.surface;
@@ -91,6 +126,7 @@ export class Workspace {
     this.#fitted = {stage, surface, width: frame.width, height: frame.height};
     stage.classList.toggle('portrait', frame.height > frame.width);
     fitSurface(surface, stage, frame.width, frame.height);
+    this.matchOverlay.fit();
   }
 
   #display(force = false) {
@@ -99,6 +135,7 @@ export class Workspace {
     s.frameInfo = frame ? {width: frame.width, height: frame.height, sessionId: frame.sessionId} : null;
     s.previewTransport = transport;
     s.previewFallback = fallback;
+    this.#syncMatchOverlay();
     const key = `${frame?.sessionId}/${frame?.width}/${frame?.height}/${transport}/${this.preview.status}/${fallback}/${s.templateMode}/${s.snapshotLoading}`;
     const now = performance.now();
     if (!force && key === this.#displayKey && now - this.#lastDisplay < 250) return;
@@ -248,6 +285,7 @@ export class Workspace {
   }
 
   hide() {
+    this.matchOverlay.stop();
     this.#resizeObserver?.disconnect();
     this.#observedStage = null;
     this.#fitted = null;

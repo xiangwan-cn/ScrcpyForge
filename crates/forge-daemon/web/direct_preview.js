@@ -56,6 +56,7 @@ export class DirectPreview {
   #stats = {fps: 0, mbps: 0, droppedFps: null, bufferMs: null, notice: ''};
   #stopped = false;
   #frame = null;
+  #previewId = '';
   #status = 'loading';
 
   static supported() {
@@ -82,6 +83,7 @@ export class DirectPreview {
   get element() { return this.#video; }
   get frame() { return this.#frame; }
   get status() { return this.#status; }
+  get previewId() { return this.#previewId; }
 
   mount(placeholder) {
     if (!placeholder || placeholder === this.#video) return;
@@ -190,6 +192,7 @@ export class DirectPreview {
       if (response.headers.get('x-scrcpyforge-session-id') !== this.#context.sessionId) {
         throw new Error('直传会话已变化');
       }
+      this.#previewId = response.headers.get('x-scrcpyforge-preview-id') || '';
       const mime = response.headers.get('content-type') || '';
       if (!mime.startsWith('video/mp4') || !MediaSource.isTypeSupported(mime)) {
         throw new Error('浏览器不支持当前设备的 H264 编码参数');
@@ -277,6 +280,7 @@ export class DirectPreview {
     v.hidden = true;
     if (this.#url) URL.revokeObjectURL(this.#url);
     this.#url = '';
+    this.#previewId = '';
     this.#frame = null;
     this.#status = 'idle';
   }
