@@ -20,7 +20,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use forge_core::{lua, DeviceInfo, DeviceManager, InputAction, RunScriptRequest};
+use forge_core::{
+    lua, DeviceInfo, DeviceManager, ExcludedTransports, InputAction, RunScriptRequest,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -107,6 +109,7 @@ struct SessionStateSnapshot {
 #[derive(Serialize)]
 struct StateSnapshot {
     devices: Vec<DeviceInfo>,
+    excluded_transports: ExcludedTransports,
     sessions: Vec<SessionStateSnapshot>,
     runs: Vec<ScriptRunStatus>,
     scripts: Vec<String>,
@@ -516,7 +519,8 @@ fn spawn_polling(
                         _ = shutdown.recv() => break,
                         _ = ensure_sessions_for_devices(&manager, &devices, &session_autostart_blocked) => {},
                     }
-                    delay = if has_active_device {
+                    delay = if has_active_device || manager.excluded_transports().await.checking > 0
+                    {
                         Duration::from_secs(5)
                     } else {
                         (delay * 2).min(Duration::from_secs(60))
@@ -821,7 +825,11 @@ async fn devices(State(s): State<AppState>) -> impl IntoResponse {
     Json(s.manager.devices().await)
 }
 async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let (devices, active_sessions) = s.manager.snapshot().await;
+    let forge_core::manager::ManagerSnapshot {
+        devices,
+        sessions: active_sessions,
+        excluded_transports,
+    } = s.manager.snapshot().await;
     let mut session_snapshots = Vec::with_capacity(active_sessions.len());
     for (serial, session) in active_sessions {
         let (activity_state, script_active, script_generation, preview_profile, preview_mode) =
@@ -875,6 +883,7 @@ async fn state(State(s): State<AppState>, headers: HeaderMap) -> Result<Response
     };
     let snapshot = StateSnapshot {
         devices,
+        excluded_transports,
         sessions: session_snapshots,
         runs,
         scripts,
@@ -938,9 +947,9 @@ async fn connect(
 ) -> Result<impl IntoResponse, ApiError> {
     forge_core::adb::validate_endpoint(&body.endpoint)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let devices = s.manager.connect(&body.endpoint).await?;
+    let result = s.manager.connect(&body.endpoint).await;
     s.polling_wake.notify_one();
-    Ok(Json(devices))
+    Ok(Json(result?))
 }
 async fn pairing_services(State(s): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(s.manager.pairing_services().await?))
@@ -2022,6 +2031,7 @@ fn templates_dir() -> PathBuf {
 
 fn state_etag(snapshot: &StateSnapshot) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.excluded_transports.hash(&mut hasher);
     for device in &snapshot.devices {
         device.serial.hash(&mut hasher);
         device.device_id.hash(&mut hasher);

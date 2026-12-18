@@ -114,6 +114,42 @@ impl Adb {
         parse_display_size(&output).context("could not determine Android display size")
     }
 
+    /// ADB is also implemented by non-Android hardware (e.g. USB modems).
+    /// Require a real Android display before admitting a transport to SF.
+    pub(crate) async fn display_support(&self, target: &AdbTarget) -> DisplaySupport {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            self.output_for(target, &["shell", "wm", "size"]),
+        )
+        .await
+        {
+            Ok(Ok(output)) if parse_display_size(&output).is_some() => DisplaySupport::Confirmed,
+            Ok(Ok(_)) => {
+                // An Android device may be booting and not have WindowManager
+                // yet. Check the SDK only on this uncommon path, rather than
+                // misclassifying it as unsupported for the negative-cache TTL.
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.output_for(target, &["shell", "getprop", "ro.build.version.sdk"]),
+                )
+                .await
+                {
+                    Ok(Ok(bytes))
+                        if String::from_utf8_lossy(&bytes)
+                            .trim()
+                            .parse::<u32>()
+                            .is_ok_and(|sdk| sdk > 0) =>
+                    {
+                        DisplaySupport::Checking
+                    }
+                    Ok(Ok(_)) => DisplaySupport::Unsupported,
+                    _ => DisplaySupport::Checking,
+                }
+            }
+            _ => DisplaySupport::Checking,
+        }
+    }
+
     /// Probe only already-authorized transports. Missing/placeholder serials
     /// are not evidence for merging devices; do not group by product/model.
     pub async fn physical_identity(&self, device: &DeviceInfo) -> Option<String> {
@@ -296,6 +332,13 @@ impl Adb {
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         self.output_for(target, &refs).await.map(|_| ())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplaySupport {
+    Confirmed,
+    Unsupported,
+    Checking,
 }
 
 fn parse_display_size(output: &[u8]) -> Option<(u32, u32)> {

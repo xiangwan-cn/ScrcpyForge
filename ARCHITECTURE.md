@@ -17,6 +17,12 @@ f-mon page / standalone UI / CLI
 The daemon is the single owner of devices and scrcpy sessions. Frontends can be
 restarted independently and multiple clients can observe the same session.
 
+The device inventory separates raw ADB transport state from usable Android
+display devices (`manager/inventory.rs`). Display and identity probes are
+cached per transport, including unsupported devices. Only confirmed eligible
+routes enter device grouping, automatic capture and frontend card lists;
+unavailable connections are reported as compact diagnostic counts.
+
 Each device owns a bounded runtime: the async socket reader only parses packets,
 a named decoder worker owns FFmpeg, a latest-frame slot feeds one Lua worker,
 and a bounded InputWriter serializes control messages. The script slot is

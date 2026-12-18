@@ -16,13 +16,28 @@ use crate::{
         options::{CaptureProfile, SessionOptions},
         ScrcpySession,
     },
-    DeviceInfo, DeviceState, ForgeEvent, InputAction, PairingService,
+    DeviceInfo, DeviceState, ExcludedTransports, ForgeEvent, InputAction, PairingService,
 };
+
+mod inventory;
+use inventory::DeviceProbes;
+
+#[derive(Default)]
+struct Inventory {
+    devices: Vec<DeviceInfo>,
+    excluded_transports: ExcludedTransports,
+}
+
+pub struct ManagerSnapshot {
+    pub devices: Vec<DeviceInfo>,
+    pub sessions: Vec<(String, Arc<ScrcpySession>)>,
+    pub excluded_transports: ExcludedTransports,
+}
 
 #[derive(Clone)]
 pub struct DeviceManager {
     adb: Adb,
-    devices: Arc<RwLock<Vec<DeviceInfo>>>,
+    inventory: Arc<RwLock<Inventory>>,
     events: broadcast::Sender<ForgeEvent>,
     sessions: Arc<RwLock<HashMap<String, Arc<ScrcpySession>>>>,
     capture_preferences: Arc<std::sync::Mutex<BTreeMap<String, CaptureProfile>>>,
@@ -34,23 +49,13 @@ pub struct DeviceManager {
     scan_gate: Arc<Mutex<()>>,
     mdns_last_probe: Arc<std::sync::Mutex<Option<Instant>>>,
     mdns_services: Arc<Mutex<Vec<PairingService>>>,
-    identities: Arc<Mutex<HashMap<AdbTarget, IdentityEntry>>>,
+    probes: Arc<Mutex<DeviceProbes>>,
     stopping_all: Arc<AtomicBool>,
     // Incremented whenever stop-all starts. A start that was already in the
     // ADB/scrcpy connection phase must not insert its result after that stop
     // operation has drained the session map.
     start_epoch: Arc<std::sync::atomic::AtomicU64>,
     stop_all_gate: Arc<Mutex<()>>,
-}
-
-#[derive(Clone)]
-struct IdentityEntry {
-    id: Option<String>,
-    checked_at: Instant,
-    verified_at: Option<Instant>,
-    ready: bool,
-    product: Option<String>,
-    model: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -64,7 +69,7 @@ impl DeviceManager {
         let (events, _) = broadcast::channel(256);
         Self {
             adb: Adb::default(),
-            devices: Arc::new(RwLock::new(Vec::new())),
+            inventory: Default::default(),
             events,
             sessions: Default::default(),
             capture_preferences: Default::default(),
@@ -73,7 +78,7 @@ impl DeviceManager {
             scan_gate: Arc::new(Mutex::new(())),
             mdns_last_probe: Default::default(),
             mdns_services: Default::default(),
-            identities: Default::default(),
+            probes: Default::default(),
             stopping_all: Arc::new(AtomicBool::new(false)),
             start_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stop_all_gate: Arc::new(Mutex::new(())),
@@ -87,18 +92,21 @@ impl DeviceManager {
         self.events.clone()
     }
     pub async fn devices(&self) -> Vec<DeviceInfo> {
-        self.devices.read().await.clone()
+        self.inventory.read().await.devices.clone()
+    }
+    pub async fn excluded_transports(&self) -> ExcludedTransports {
+        self.inventory.read().await.excluded_transports
     }
     pub fn adb(&self) -> &Adb {
         &self.adb
     }
     pub async fn device(&self, target: &str) -> Option<DeviceInfo> {
-        find_device(&self.devices.read().await, target).cloned()
+        find_device(&self.inventory.read().await.devices, target).cloned()
     }
 
     pub async fn session(&self, target: &str) -> Option<Arc<ScrcpySession>> {
-        let devices = self.devices.read().await;
-        let device = find_device(&devices, target)?;
+        let inventory = self.inventory.read().await;
+        let device = find_device(&inventory.devices, target)?;
         let sessions = self.sessions.read().await;
         sessions
             .get(device.key())
@@ -107,13 +115,14 @@ impl DeviceManager {
     }
 
     pub async fn sessions(&self) -> Vec<(String, Arc<ScrcpySession>)> {
-        self.snapshot().await.1
+        self.snapshot().await.sessions
     }
-    pub async fn snapshot(&self) -> (Vec<DeviceInfo>, Vec<(String, Arc<ScrcpySession>)>) {
+    pub async fn snapshot(&self) -> ManagerSnapshot {
         // Inventory and selected route are read at the same lock boundary.
-        let devices = self.devices.read().await;
+        let inventory = self.inventory.read().await;
         let sessions = self.sessions.read().await;
-        let active = devices
+        let active = inventory
+            .devices
             .iter()
             .filter_map(|device| {
                 sessions
@@ -122,7 +131,11 @@ impl DeviceManager {
                     .map(|s| (device.serial.clone(), s.clone()))
             })
             .collect();
-        (devices.clone(), active)
+        ManagerSnapshot {
+            devices: inventory.devices.clone(),
+            sessions: active,
+            excluded_transports: inventory.excluded_transports,
+        }
     }
 
     pub async fn start_session(
@@ -246,15 +259,15 @@ impl DeviceManager {
             }
             // The inventory could change during the scrcpy handshake. Publish
             // only if the selected physical device and exact route still match.
-            let devices = self.devices.read().await;
-            let current = find_device(&devices, &key);
+            let inventory = self.inventory.read().await;
+            let current = find_device(&inventory.devices, &key);
             let mut sessions = self.sessions.write().await;
             if self.stopping_all.load(Ordering::Acquire)
                 || self.start_epoch.load(Ordering::Acquire) != start_epoch
                 || !current.is_some_and(|d| session_matches(&session, d))
             {
                 drop(sessions);
-                drop(devices);
+                drop(inventory);
                 let _ = session.shutdown().await;
                 anyhow::bail!("device route changed while starting a session");
             }
@@ -313,17 +326,17 @@ impl DeviceManager {
         for key in keys {
             let lock = self.device_lock(&key);
             let guard = lock.lock().await;
-            let devices = self.devices.read().await;
+            let inventory = self.inventory.read().await;
             let mut sessions = self.sessions.write().await;
             let removed = if sessions.get(&key).is_some_and(|s| {
-                !find_device(&devices, &key).is_some_and(|d| session_matches(s, d))
+                !find_device(&inventory.devices, &key).is_some_and(|d| session_matches(s, d))
             }) {
                 sessions.remove(&key)
             } else {
                 None
             };
             drop(sessions);
-            drop(devices);
+            drop(inventory);
             if let Some(session) = removed {
                 let _ = session.shutdown().await;
                 let _ = self.events.send(ForgeEvent::SessionChanged {
@@ -436,10 +449,9 @@ impl DeviceManager {
 
     async fn publish_inventory(
         &self,
-        mut raw: Vec<DeviceInfo>,
+        raw: Vec<DeviceInfo>,
         services: &[PairingService],
     ) -> Result<Vec<DeviceInfo>> {
-        let now = Instant::now();
         let live_routes = self
             .sessions
             .read()
@@ -448,92 +460,13 @@ impl DeviceManager {
             .filter(|s| s.is_alive())
             .map(|s| s.target.clone())
             .collect::<HashSet<_>>();
-        let mut cache = self.identities.lock().await;
-        let present = raw
-            .iter()
-            .map(AdbTarget::from_device)
-            .collect::<HashSet<_>>();
-        cache.retain(|route, _| present.contains(route));
-        let mut probes = tokio::task::JoinSet::new();
-        let permits = Arc::new(Semaphore::new(4));
-        for device in &raw {
-            let target = AdbTarget::from_device(device);
-            let ready = device.state == DeviceState::Device;
-            if !ready {
-                if let Some(entry) = cache.get_mut(&target) {
-                    entry.ready = false;
-                }
-                continue;
-            }
-            let fresh = cache.get(&target).is_some_and(|entry| {
-                entry.ready
-                    && entry.product == device.product
-                    && entry.model == device.model
-                    && entry.checked_at.elapsed()
-                        < if entry.id.is_some() {
-                            Duration::from_secs(300)
-                        } else {
-                            Duration::from_secs(15)
-                        }
-            });
-            if fresh {
-                continue;
-            }
-            let permit = permits.clone().acquire_owned().await?;
-            let adb = self.adb.clone();
-            let device = device.clone();
-            probes.spawn(async move {
-                let _permit = permit;
-                let id = adb.physical_identity(&device).await;
-                (target, device, id)
-            });
-        }
-        while let Some(result) = probes.join_next().await {
-            if let Ok((target, device, id)) = result {
-                // A brief probe failure on an unchanged, still-live route
-                // must not split a known physical device into two sessions.
-                let previous = cache.get(&target).filter(|entry| {
-                    entry.ready
-                        && entry.product == device.product
-                        && entry.model == device.model
-                        && (entry
-                            .verified_at
-                            .is_some_and(|when| when.elapsed() < Duration::from_secs(600))
-                            || live_routes.contains(&target))
-                });
-                let verified_at = if id.is_some() {
-                    Some(now)
-                } else {
-                    previous.and_then(|entry| entry.verified_at)
-                };
-                let id = id.or_else(|| previous.and_then(|entry| entry.id.clone()));
-                cache.insert(
-                    target,
-                    IdentityEntry {
-                        id,
-                        checked_at: now,
-                        verified_at,
-                        ready: true,
-                        product: device.product,
-                        model: device.model,
-                    },
-                );
-            }
-        }
-        for device in &mut raw {
-            let target = AdbTarget::from_device(device);
-            device.device_id = cache
-                .get(&target)
-                .and_then(|entry| entry.id.clone())
-                .unwrap_or_else(|| fallback_id(&target));
-            for service in services {
-                if service_matches(service, device) && device.serial != service.endpoint {
-                    device.aliases.push(service.endpoint.clone());
-                }
-            }
-        }
-        drop(cache);
-        let mut current = self.devices.write().await;
+        let (eligible, excluded_transports) = self
+            .probes
+            .lock()
+            .await
+            .project(&self.adb, raw, services, &live_routes)
+            .await?;
+        let mut current = self.inventory.write().await;
         let sessions = self.sessions.read().await;
         let active = sessions
             .iter()
@@ -548,9 +481,13 @@ impl DeviceManager {
                 )
             })
             .collect();
-        let devices = group_devices(raw, &current, &active);
-        let changed = *current != devices;
-        *current = devices.clone();
+        let devices = group_devices(eligible, &current.devices, &active);
+        let changed =
+            current.devices != devices || current.excluded_transports != excluded_transports;
+        *current = Inventory {
+            devices: devices.clone(),
+            excluded_transports,
+        };
         drop(sessions);
         drop(current);
         // Removal of an old route is serialized with the next session start.
@@ -562,6 +499,7 @@ impl DeviceManager {
         if changed {
             let _ = self.events.send(ForgeEvent::DeviceSnapshot {
                 devices: devices.clone(),
+                excluded_transports,
             });
         }
         Ok(devices)
@@ -583,7 +521,7 @@ impl DeviceManager {
             devices.iter().any(|d| d.state == DeviceState::Device
                 && (endpoints_equal(&d.serial, endpoint)
                     || d.aliases.iter().any(|a| endpoints_equal(a, endpoint)))),
-            "ADB did not report the requested endpoint as online"
+            "The requested ADB endpoint is unavailable or not yet confirmed as a capture device"
         );
         Ok(devices)
     }
@@ -1025,9 +963,13 @@ mod tests {
         let script = format!(
             r#"#!/bin/sh
 case "$1" in
-  devices) printf 'List of devices attached\n192.0.2.10:5555 device product:p model:m transport_id:3\nadb-a (2)._adb-tls-connect._tcp device product:p model:m transport_id:2\nadb-a._adb-tls-connect._tcp device product:p model:m transport_id:1\nadb-b._adb-tls-connect._tcp device product:p model:m transport_id:4\n';;
+  devices) printf 'List of devices attached\n192.0.2.10:5555 device product:p model:m transport_id:3\nadb-a (2)._adb-tls-connect._tcp device product:p model:m transport_id:2\nadb-a._adb-tls-connect._tcp device product:p model:m transport_id:1\nadb-b._adb-tls-connect._tcp device product:p model:m transport_id:4\nusb-modem device usb:1-2 transport_id:5\n192.0.2.20:5566 offline transport_id:6\nphone-awaiting-auth unauthorized transport_id:7\nandroid-booting device transport_id:8\n';;
   mdns) printf 'List of discovered mdns services\nadb-a (2)\t_adb-tls-connect._tcp\t192.0.2.10:5555\nadb-a\t_adb-tls-connect._tcp\t192.0.2.10:5556\nadb-b\t_adb-tls-connect._tcp\t192.0.2.11:5555\n';;
-  -t) printf '%s\n' "$2" >> '{}'; if [ "$2" = 4 ]; then echo DEVICE-B; else echo DEVICE-A; fi;;
+  -t) printf '%s %s %s\n' "$2" "$4" "$5" >> '{}'; case "$4" in
+        wm) if [ "$2" = 5 ] || [ "$2" = 8 ]; then echo "wm unavailable"; else echo "Physical size: 1080x2400"; fi;;
+        getprop) if [ "$2" = 5 ]; then echo; elif [ "$2" = 8 ]; then echo 35; elif [ "$2" = 4 ]; then echo DEVICE-B; else echo DEVICE-A; fi;;
+        *) exit 2;;
+      esac;;
   *) exit 2;;
 esac
 "#,
@@ -1037,6 +979,7 @@ esac
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut manager = super::DeviceManager::new();
         manager.adb = super::Adb::test_program(path.to_string_lossy().to_string());
+        let mut events = manager.subscribe();
         let first = manager.scan(false).await;
         let second = manager.scan(false).await;
         let probes = std::fs::read_to_string(&log).unwrap_or_default();
@@ -1045,7 +988,35 @@ esac
         let first = first.unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(first, second.unwrap());
-        assert_eq!(probes.lines().count(), 4);
+        // Four legitimate routes, each with a display + identity probe;
+        // the non-Android module and booting Android get capability probes
+        // only, never physical identity probes or automatic sessions.
+        assert_eq!(probes.lines().count(), 12);
+        assert!(probes.lines().any(|line| line == "5 wm size"));
+        assert!(probes
+            .lines()
+            .any(|line| line == "5 getprop ro.build.version.sdk"));
+        assert!(!probes
+            .lines()
+            .any(|line| line.starts_with("5 getprop ro.serialno")));
+        let excluded = manager.excluded_transports().await;
+        assert_eq!(excluded.offline, 1);
+        assert_eq!(excluded.unauthorized, 1);
+        assert_eq!(excluded.unsupported, 1);
+        assert_eq!(excluded.checking, 1);
+        let crate::ForgeEvent::DeviceSnapshot {
+            devices,
+            excluded_transports,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected inventory event")
+        };
+        assert_eq!(devices, first);
+        assert_eq!(excluded_transports, excluded);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         let physical = first
             .iter()
             .find(|d| d.serial == "192.0.2.10:5555")

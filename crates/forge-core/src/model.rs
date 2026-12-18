@@ -26,6 +26,17 @@ pub struct DeviceInfo {
     pub wireless: bool,
 }
 
+/// Counts of registered ADB transports omitted from the usable device list.
+/// These are connection counts, not deduplicated physical device counts.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ExcludedTransports {
+    pub offline: usize,
+    pub unauthorized: usize,
+    pub unsupported: usize,
+    pub checking: usize,
+    pub unknown: usize,
+}
+
 impl DeviceInfo {
     pub fn key(&self) -> &str {
         if self.device_id.is_empty() {
@@ -119,11 +130,25 @@ impl InputAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ForgeEvent {
-    DeviceSnapshot { devices: Vec<DeviceInfo> },
-    SessionChanged { device_id: String },
-    ScriptStarted { run_id: Uuid, serial: String },
-    ScriptLog { run_id: Uuid, message: String },
-    ScriptStopped { run_id: Uuid, error: Option<String> },
+    DeviceSnapshot {
+        devices: Vec<DeviceInfo>,
+        excluded_transports: ExcludedTransports,
+    },
+    SessionChanged {
+        device_id: String,
+    },
+    ScriptStarted {
+        run_id: Uuid,
+        serial: String,
+    },
+    ScriptLog {
+        run_id: Uuid,
+        message: String,
+    },
+    ScriptStopped {
+        run_id: Uuid,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

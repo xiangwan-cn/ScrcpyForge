@@ -121,9 +121,34 @@ struct SessionStateSnapshot {
 #[derive(Deserialize)]
 struct StateSnapshot {
     devices: Vec<Device>,
+    excluded_transports: ExcludedTransports,
     sessions: Vec<SessionStateSnapshot>,
     runs: Vec<ScriptRun>,
     scripts: Vec<String>,
+}
+#[derive(Default, Deserialize)]
+struct ExcludedTransports {
+    offline: usize,
+    unauthorized: usize,
+    unsupported: usize,
+    checking: usize,
+    unknown: usize,
+}
+impl ExcludedTransports {
+    fn label(&self) -> Option<String> {
+        let counts = [
+            ("待授权", self.unauthorized),
+            ("离线", self.offline),
+            ("不支持", self.unsupported),
+            ("检查中", self.checking),
+            ("状态未知", self.unknown),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count != 0)
+        .map(|(label, count)| format!("{label} {count}"))
+        .collect::<Vec<_>>();
+        (!counts.is_empty()).then(|| format!("其他 ADB 连接：{}", counts.join(" · ")))
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -170,6 +195,7 @@ enum Command {
 }
 enum Event {
     Devices(Vec<Device>),
+    ExcludedTransports(ExcludedTransports),
     PairingServices(Result<Vec<PairingService>, String>),
     PairingFinished(Result<bool, String>),
     Scripts(Vec<String>),
@@ -227,6 +253,7 @@ struct App {
     latest_frames: LatestFrames,
     visible_serials: VisibleSerials,
     devices: Vec<Device>,
+    excluded_transports: ExcludedTransports,
     scripts: Vec<String>,
     runs: HashMap<String, ScriptRun>,
     sessions: HashMap<String, CaptureInfo>,
@@ -271,6 +298,7 @@ impl App {
             latest_frames,
             visible_serials,
             devices: vec![],
+            excluded_transports: ExcludedTransports::default(),
             scripts: vec![],
             runs: HashMap::new(),
             sessions: HashMap::new(),
@@ -305,7 +333,11 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             changed = true;
             match event {
-                Event::Devices(v) => self.devices = v,
+                Event::Devices(mut v) => {
+                    v.retain(|device| device.state == "device");
+                    self.devices = v;
+                }
+                Event::ExcludedTransports(value) => self.excluded_transports = value,
                 Event::PairingServices(result) => match result {
                     Ok(services) => {
                         self.pairing_services = services;
@@ -479,6 +511,9 @@ impl eframe::App for App {
                     let _ = commands.try_send(Command::DiscoverPairingServices);
                 }
             });
+            if let Some(label) = self.excluded_transports.label() {
+                ui.small(label);
+            }
             ui.add_space(6.0);
         });
         if self.pairing_open {
@@ -754,6 +789,7 @@ fn spawn_backend(
                         Ok(Some(snapshot)) => {
                             let StateSnapshot {
                                 devices: d,
+                                excluded_transports,
                                 sessions: session_snapshots,
                                 runs: r,
                                 scripts: sc,
@@ -793,7 +829,7 @@ fn spawn_backend(
                                 .retain(|serial, frame| session_ids.get(serial) == Some(&frame.session_id));
                             preview_profiles.retain(|serial, _| se.contains(serial));
                             frame_etags.retain(|serial, _| se.contains(serial));
-                            for event in [Event::Devices(d), Event::Scripts(sc), Event::Runs(r), Event::Sessions(session_snapshots)] {
+                            for event in [Event::Devices(d), Event::ExcludedTransports(excluded_transports), Event::Scripts(sc), Event::Runs(r), Event::Sessions(session_snapshots)] {
                                 if events.try_send(event).is_err() {
                                     // A missed bounded-channel snapshot must
                                     // be retried instead of retained by ETag.

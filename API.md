@@ -82,12 +82,20 @@ when the stable state has not changed.
 ```json
 {
   "devices": [],
+  "excluded_transports": {"offline": 0, "unauthorized": 0, "unsupported": 0, "checking": 0, "unknown": 0},
   "sessions": [],
   "runs": [],
   "scripts": ["example_all_api"],
   "script_catalog_available": true
 }
 ```
+
+`devices` contains only confirmed online capture devices. The separate
+`excluded_transports` object counts unavailable, unauthorized, unsupported,
+unconfirmed, or unknown ADB connections without exposing them as devices.
+Its values count transports (not physical phones) and participate in the
+state ETag. Clients should show these counts as a compact diagnostic rather
+than allocate preview or script cards for them.
 
 ### `GET /metrics`
 
@@ -126,13 +134,18 @@ seconds.
 ]
 ```
 
-`state` is `device`, `offline`, `unauthorized`, or `unknown`. Optional ADB
-metadata fields may be `null`. Verified ADB transports for the same physical
+`state` is `device` in the published inventory. ADB's raw online status is
+not sufficient: a valid Android display size must be confirmed first. Optional
+ADB metadata fields may be `null`. Verified ADB transports for the same physical
 phone are grouped into one `device_id`; `serial` is its current selected
 transport and `aliases` lists other known connection names/endpoints. Device
 and session routes accept the stable ID or an unambiguous current transport
 name. An active session retains its route while it remains online. Identity
-probes are cached by transport; unrelated same-model phones are not merged.
+and display probes are cached by exact transport, including negative results.
+Unverified identities require a second successful display probe before a
+transport fallback is admitted, and an unverified alternative to an exact
+verified advertised endpoint is withheld. Unrelated same-model phones are not
+merged.
 
 ### `POST /devices/scan`
 
@@ -142,7 +155,8 @@ appropriate, and returns the new device array.
 ### `POST /devices/connect`
 
 Connects a reachable wireless ADB endpoint, rescans, and returns the device
-array only after ADB confirms the requested endpoint is online. An already
+array only after the requested endpoint appears in the confirmed inventory.
+If still being checked, it may appear on a subsequent scan. An already
 connected mDNS alias does not need a second IP transport.
 
 ```json
@@ -548,7 +562,7 @@ Cancels all tracked scripts and returns `202 Accepted`.
 Upgrades to WebSocket. Each text message contains one tagged JSON event:
 
 ```json
-{"type":"device_snapshot","devices":[]}
+{"type":"device_snapshot","devices":[],"excluded_transports":{"offline":0,"unauthorized":0,"unsupported":0,"checking":0,"unknown":0}}
 ```
 
 ```json
