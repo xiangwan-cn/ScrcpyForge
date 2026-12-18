@@ -1,0 +1,145 @@
+/* Semantic Design Tokens for ScrcpyForge Web Console v5.
+ * Neutral obsidian dark & clean alabaster light surfaces with Frost Blue accent
+ * (echoing assets/scrcpyforge.svg) plus optional accent presets.
+ */
+:root {
+  --bg-app: #0f1115;
+  --bg-stage: #090a0d;
+  --bg-surface: #16181e;
+  --bg-elev: #1e2129;
+  --bg-hover: #262a34;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --ink-1: #f3f4f6;
+  --ink-2: #9ba3b0;
+  --ink-3: #687080;
+  --accent: #3b82f6;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-border: rgba(59, 130, 246, 0.42);
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.34);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.36);
+  --roi: #a855f7;
+  --roi-soft: rgba(168, 85, 247, 0.13);
+  --roi-border: rgba(168, 85, 247, 0.38);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.13);
+  --danger-border: rgba(239, 68, 68, 0.36);
+  --editor-bg: #101217;
+  --shadow-float: 0 14px 38px rgba(0, 0, 0, 0.48);
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+[data-theme="light"] {
+  --bg-app: #f5f6f8;
+  --bg-stage: #12141a;
+  --bg-surface: #ffffff;
+  --bg-elev: #f1f3f6;
+  --bg-hover: #e6e9ef;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --ink-1: #0f172a;
+  --ink-2: #475569;
+  --ink-3: #8b95a5;
+  --accent: #2563eb;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --accent-border: rgba(37, 99, 235, 0.34);
+  --ok: #16a34a;
+  --ok-soft: rgba(22, 163, 74, 0.10);
+  --ok-border: rgba(22, 163, 74, 0.32);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.10);
+  --warn-border: rgba(217, 119, 6, 0.32);
+  --roi: #9333ea;
+  --roi-soft: rgba(147, 51, 234, 0.10);
+  --roi-border: rgba(147, 51, 234, 0.32);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.10);
+  --danger-border: rgba(220, 38, 38, 0.32);
+  --editor-bg: #16181e;
+  --shadow-float: 0 14px 38px rgba(15, 23, 42, 0.16);
+}
+
+[data-palette="mono"] {
+  --accent: #f4f4f5;
+  --accent-ink: #111215;
+  --accent-soft: rgba(244, 244, 245, 0.12);
+  --accent-border: rgba(244, 244, 245, 0.32);
+}
+[data-theme="light"][data-palette="mono"] {
+  --accent: #18181b;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(24, 24, 27, 0.08);
+  --accent-border: rgba(24, 24, 27, 0.28);
+}
+
+[data-palette="indigo"] {
+  --accent: #6366f1;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(99, 102, 241, 0.15);
+  --accent-border: rgba(99, 102, 241, 0.42);
+}
+[data-theme="light"][data-palette="indigo"] {
+  --accent: #4f46e5;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(79, 70, 229, 0.10);
+  --accent-border: rgba(79, 70, 229, 0.34);
+}
+
+[data-palette="emerald"] {
+  --accent: #10b981;
+  --accent-ink: #041c13;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+  --accent-border: rgba(16, 185, 129, 0.40);
+}
+[data-theme="light"][data-palette="emerald"] {
+  --accent: #059669;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(5, 150, 105, 0.10);
+  --accent-border: rgba(5, 150, 105, 0.34);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-app);
+  color: var(--ink-1);
+  font: 13px/1.5 var(--font-ui);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+button { border: none; background: transparent; padding: 0; cursor: pointer; }
+button:disabled { opacity: 0.38; cursor: not-allowed; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+h1, h2, h3, h4, p { margin: 0; }
+[hidden] { display: none !important; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--ink-3); }
+.sub { color: var(--ink-2); }
+.trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grow { flex: 1; min-width: 0; }
+.spacer { flex: 1; }
+svg.ico {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  display: block;
+  flex: none;
+}
+svg.ico.sm { width: 13px; height: 13px; }
+svg.ico.lg { width: 20px; height: 20px; }

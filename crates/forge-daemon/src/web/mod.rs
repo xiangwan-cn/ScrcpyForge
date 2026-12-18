@@ -1,26 +1,25 @@
 //! The built-in browser console. It reuses the daemon's device/session/script
 //! operations and serves embedded assets, with no separate web process.
-use crate::{
-    capture_preferences, default_capture_profile_path, load_named, script_capture, ApiError,
-    AppState,
-};
+use crate::{capture_preferences, default_capture_profile_path, ApiError, AppState};
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::State,
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{delete, get, post},
     Json, Router,
 };
-use forge_core::session::options::{CaptureProfile, ScriptCaptureSize};
+use forge_core::session::options::CaptureProfile;
 use serde::Deserialize;
 use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 mod control;
 mod match_overlay;
+mod scripts;
 mod templates;
 mod video;
+mod vision;
 pub(crate) use match_overlay::PreviewTimelines;
 pub(crate) use templates::Snapshots;
 
@@ -42,9 +41,11 @@ macro_rules! assets {
 
 assets! {
     "/" => ("text/html; charset=utf-8", "index.html"),
+    "/web/tokens.css" => ("text/css; charset=utf-8", "tokens.css"),
     "/web/app.css" => ("text/css; charset=utf-8", "app.css"),
     "/web/app.js" => ("text/javascript; charset=utf-8", "app.js"),
     "/web/api.js" => ("text/javascript; charset=utf-8", "api.js"),
+    "/web/store.js" => ("text/javascript; charset=utf-8", "store.js"),
     "/web/views.js" => ("text/javascript; charset=utf-8", "views.js"),
     "/web/preview.js" => ("text/javascript; charset=utf-8", "preview.js"),
     "/web/preview_stats.js" => ("text/javascript; charset=utf-8", "preview_stats.js"),
@@ -69,10 +70,23 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/v2/web/default-capture-profile",
             post(set_default_capture),
         )
-        .route("/api/v2/web/scripts/{name}", get(script_details))
+        .route("/api/v2/web/scripts", get(scripts::list_catalog))
+        .route("/api/v2/web/scripts/{name}", get(scripts::details))
+        .route(
+            "/api/v2/web/scripts/{name}/source",
+            get(scripts::get_source).put(scripts::save_source),
+        )
         .route(
             "/api/v2/web/devices/{serial}/control",
             post(control::control),
+        )
+        .route(
+            "/api/v2/web/devices/{serial}/test-template",
+            post(vision::test_template),
+        )
+        .route(
+            "/api/v2/web/devices/{serial}/roi-state",
+            get(vision::get_roi_state).delete(vision::delete_roi_state),
         )
         .route(
             "/api/v2/web/devices/{serial}/snapshot",
@@ -112,21 +126,6 @@ async fn set_default_capture(
     })
     .await??;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn script_details(Path(name): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    let source = load_named(&name).await?;
-    let size = script_capture::declared_size(&source)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?
-        .map(|size| match size {
-            ScriptCaptureSize::Native => "native".to_owned(),
-            ScriptCaptureSize::ShortEdge(pixels) => format!("short_edge={pixels}"),
-            ScriptCaptureSize::LongEdge(pixels) => format!("long_edge={pixels}"),
-        });
-    Ok(Json(serde_json::json!({
-        "name": name,
-        "capture_size": size,
-    })))
 }
 
 /// A bearer-authorized HTTP stream for browsers, which cannot set an

@@ -1,58 +1,88 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
 <title>ScrcpyForge · Web 控制台</title>
-
+<link rel="stylesheet" href="/web/tokens.css">
 <link rel="stylesheet" href="/web/app.css">
 </head>
 <body>
 <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><defs>
-<symbol id="i-brand" viewBox="0 0 24 24"><path d="M5 4h11a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3z"/><path d="M2 8h7m-4-3 4 3-4 3M11 14h11m-4-3 4 3-4 3M10 17h4"/></symbol>
-<symbol id="i-device" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10 5h4m-3 13h2"/></symbol>
-<symbol id="i-script" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5M8 13l3-3m0 6-3-3m7-3 3 3-3 3"/></symbol>
-<symbol id="i-template" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="2"/><path d="m3 17 5-4 3 2 4-5 6 7"/></symbol>
-<symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 21V3m0 18h18M6 16l4-5 4 3 6-8"/><circle cx="20" cy="6" r="1"/></symbol>
-<symbol id="i-settings" viewBox="0 0 24 24"><path d="m10 3-1 3-3 .8-3 4.3 2 2.6-.5 3.4 3.9 3.1 3.2-1.1 3.2 1.1 3.9-3.1-.5-3.4 2-2.6-3-4.3-3-.8-1-3z"/><circle cx="12" cy="12" r="3"/></symbol>
-<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-5L3 8m0-5v5h5m12 8-3 3a8 8 0 0 1-14-5m18 7v-5h-5"/></symbol>
-<symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></symbol>
-<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
-<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
-<symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M10 10a3 3 0 0 0 4 4M6 6c-3 2-4 6-4 6s4 7 10 7c2 0 4-.7 6-2M10 5h2c6 0 10 7 10 7s-1 2-3 4"/></symbol>
-<symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></symbol>
-<symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r=".8" fill="currentColor"/></symbol>
-<symbol id="i-bolt" viewBox="0 0 24 24"><path d="m14 2-9 12h7l-2 8 9-12h-7z"/></symbol>
-<symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
-<symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9m-5-6a8 8 0 1 0 10 0"/></symbol>
-<symbol id="i-back" viewBox="0 0 24 24"><path d="m9 6-6 6 6 6m-6-6h18"/></symbol>
-<symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10h-6v-6H9v6H3z"/></symbol>
-<symbol id="i-recent" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M8 2h8m-8 20h8"/></symbol>
-<symbol id="i-rotate" viewBox="0 0 24 24"><rect x="8" y="6" width="8" height="12" rx="2" transform="rotate(-45 12 12)"/><path d="M3 10a9 9 0 0 1 10-7l3 2m-2-5 2 5-5 1m10 8a9 9 0 0 1-10 7l-3-2m2 5-2-5 5-1"/></symbol>
-<symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M5 10h1m3 0h1m3 0h1m3 0h1M5 13h1m3 0h1m3 0h1m3 0h1M8 16h8"/></symbol>
-<symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></symbol>
-<symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
-<symbol id="i-shrink" viewBox="0 0 24 24"><path d="M3 8h5V3m13 5h-5V3M8 21v-5H3m13 5v-5h5"/></symbol>
-<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/></symbol>
-<symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></symbol>
-<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
-<symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
-<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
-<symbol id="i-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 1-3 3a4 4 0 0 0 6 6l3-3m2-2 3-3a4 4 0 0 0-6-6l-3 3"/></symbol>
-<symbol id="i-log" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/></symbol>
-<symbol id="i-warning" viewBox="0 0 24 24"><path d="m12 3 10 18H2zM12 9v5m0 3v1"/></symbol>
-<symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 14h10l1-14M10 11v6m4-6v6"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10 5.5h4M11 18h2"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/></symbol>
+  <symbol id="i-img" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m3 17 5-4.5 3.5 2.5 4-5 5.5 7"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-5L3 8m0-5v5h5m12 8-3 3a8 8 0 0 1-14-5m18 7v-5h-5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/></symbol>
+  <symbol id="i-recent" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/></symbol>
+  <symbol id="i-vol-up" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM17 9v6m-3-3h6"/></symbol>
+  <symbol id="i-vol-down" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM14 12h6"/></symbol>
+  <symbol id="i-kbd" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9m-5.5-5.5a8 8 0 1 0 11 0"/></symbol>
+  <symbol id="i-dropper" viewBox="0 0 24 24"><path d="m19 5-4-4-2.5 2.5 1.5 1.5-9.5 9.5L3 19l4.5-1.5L17 8l1.5 1.5z"/></symbol>
+  <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 9-12h-7z"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 14h10l1-14M10 11v6m4-6v6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M10 10a3 3 0 0 0 4 4M6 6c-3 2-4 6-4 6s4 7 10 7c2 0 4-.7 6-2M10 5h2c6 0 10 7 10 7s-1 2-3 4"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 24 24"><path d="m12 3 10 18H2zM12 9v5m0 3v1"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 1-3 3a4 4 0 0 0 6 6l3-3m2-2 3-3a4 4 0 0 0-6-6l-3 3"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
 </defs></svg>
-<header class="topbar">
- <div class="brand"><span class="brand-mark"><svg class="icon"><use href="#i-brand"/></svg></span><div><strong>ScrcpyForge</strong><small>WEB CONSOLE</small></div></div><span class="top-divider"></span><span class="topbar-title">设备工作台</span>
- <div class="topbar-right"><span class="status-pill" id="serviceStatus"><span class="dot off"></span>连接中</span><span id="accessBadge" class="access-badge"></span><button class="btn" data-action="scan" disabled title="扫描设备"><svg class="icon"><use href="#i-refresh"/></svg><span class="text-mobile-hide">刷新</span></button><button class="btn primary" data-action="connect" disabled><svg class="icon"><use href="#i-plus"/></svg>连接设备</button></div>
-</header>
-<div class="shell">
- <aside class="sidebar"><div><div class="section-label">控制台</div><nav id="nav" class="nav" aria-label="主导航"></nav></div><section class="sidebar-devices"><div class="device-group-head"><div class="section-label" id="deviceLabel">设备</div><button class="mini-icon" data-action="scan" title="扫描设备"><svg class="icon sm"><use href="#i-refresh"/></svg></button></div><div class="device-list" id="deviceList"></div></section><div class="sidebar-bottom"><div class="sidebar-note"><strong><svg class="icon sm"><use href="#i-bolt"/></svg>按需运行</strong>预览关闭或页面隐藏时释放资源，脚本继续在原会话中运行。</div><div class="sidebar-version"><span id="versionInfo">API v2</span><button class="mini-icon" data-action="logout" id="logoutButton" title="退出令牌登录" aria-label="退出令牌登录" hidden><svg class="icon sm"><use href="#i-lock"/></svg></button></div></div></aside>
- <main id="content" class="content"><div class="empty-inline">正在连接 ScrcpyForge…</div></main>
+
+<div class="app" id="app">
+  <header class="topbar" id="topbar">
+    <div class="brand">
+      <div class="brand-mark">SF</div>
+      <span class="brand-name">ScrcpyForge</span>
+    </div>
+    <nav class="primary-nav" id="primaryNav" aria-label="主导航"></nav>
+    <div class="top-right">
+      <span class="status-pill" id="serviceStatus"><span class="dot off"></span>连接中</span>
+      <span class="access-badge" id="accessBadge"></span>
+      <button type="button" class="btn sm accent" data-action="connect" disabled><svg class="ico sm"><use href="#i-plus"/></svg><span class="hide-xs">连接设备</span></button>
+      <button type="button" class="btn sm icon ghost" data-action="settings" title="设置" aria-label="设置" disabled><svg class="ico"><use href="#i-settings"/></svg></button>
+      <button type="button" class="btn sm icon ghost" data-action="toggle-theme" title="切换暗色 / 浅色" aria-label="切换主题"><svg class="ico"><use href="#i-sun"/></svg></button>
+      <button type="button" class="btn sm icon ghost" data-action="logout" id="logoutButton" title="退出令牌登录" aria-label="退出令牌登录" hidden><svg class="ico"><use href="#i-lock"/></svg></button>
+    </div>
+  </header>
+
+  <main class="host" id="appHost">
+    <div class="center-state">正在连接 ScrcpyForge…</div>
+  </main>
 </div>
-<dialog id="modal"><div class="dialog-head"><h2 id="modalTitle"></h2><button class="btn ghost icon-only sm" data-action="close-modal" aria-label="关闭对话框"><svg class="icon"><use href="#i-close"/></svg></button></div><div id="modalBody" class="dialog-body"></div><div id="modalFooter" class="dialog-footer"></div></dialog>
-<dialog id="cropModal" class="crop-dialog"><div class="dialog-head"><h2>确认保存模板</h2><button class="btn ghost icon-only sm" data-action="cancel-crop" aria-label="取消框选"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body crop-layout"><div class="crop-stage"><canvas id="cropCanvas"></canvas></div><div><span class="tag teal">原始像素裁切</span><p id="cropInfo" class="subtle" style="margin:9px 0 14px"></p><label class="field-label" for="templateName">模板名称 / 相对路径</label><input id="templateName" class="input" maxlength="240" value="new-template" autocomplete="off"><p class="dialog-helper">按冻结画面的原始像素保存 PNG；可填写文件夹/名称.png。</p><p id="cropError" style="color:var(--red);font-size:12px;margin-top:8px"></p></div></div><div class="dialog-footer"><button class="btn" data-action="cancel-crop">重新框选</button><button class="btn primary" data-action="save-crop"><svg class="icon"><use href="#i-check"/></svg>保存模板</button></div></dialog>
+
+<div class="loupe" id="loupe" hidden>
+  <canvas id="loupeCanvas" width="120" height="120"></canvas>
+  <div class="loupe-cross"></div>
+  <span class="loupe-tag mono" id="loupeTag">8×</span>
+</div>
+
+<dialog id="modal">
+  <div class="dialog-head">
+    <h2 id="modalTitle"></h2>
+    <button type="button" class="btn sm icon ghost" data-action="close-modal" aria-label="关闭对话框"><svg class="ico sm"><use href="#i-close"/></svg></button>
+  </div>
+  <div id="modalBody" class="dialog-body"></div>
+  <div id="modalFooter" class="dialog-footer"></div>
+</dialog>
+
 <div class="toast-stack" id="toasts" role="status" aria-live="polite"></div>
 <script type="module" src="/web/app.js"></script>
 </body>

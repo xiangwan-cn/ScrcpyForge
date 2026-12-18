@@ -36,6 +36,7 @@ export class Preview {
   #samples = [];
   #lastChecked = 0;
   #frame = null;
+  #probeCanvas = null;
   #state = 'idle';
   #error = '';
 
@@ -265,8 +266,39 @@ export class Preview {
       ctx.fillRect(0, y1, x1, h);
       ctx.fillRect(x2, y1, frame.width - x2, h);
       ctx.lineWidth = Math.max(2, (frame.width / (canvas.clientWidth || frame.width)) * 2);
-      ctx.strokeStyle = '#64e0c4';
+      ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#3b82f6';
       ctx.strokeRect(x1, y1, w, h);
+    }
+  }
+
+  samplePixel(x, y) {
+    const frame = this.frame;
+    if (!frame || !frame.image) return null;
+    try {
+      const probe = this.#probeCanvas || (this.#probeCanvas = document.createElement('canvas'));
+      probe.width = 1;
+      probe.height = 1;
+      const ctx = probe.getContext('2d', {willReadFrequently: true});
+      ctx.drawImage(frame.image, x, y, 1, 1, 0, 0, 1, 1);
+      const data = ctx.getImageData(0, 0, 1, 1).data;
+      return '#' + [data[0], data[1], data[2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+    } catch {
+      return null;
+    }
+  }
+
+  drawLoupe(targetCanvas, x, y, radius = 9) {
+    const frame = this.frame;
+    if (!frame || !frame.image || !targetCanvas) return false;
+    try {
+      const ctx = targetCanvas.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+      const size = radius * 2 + 1;
+      ctx.drawImage(frame.image, x - radius, y - radius, size, size, 0, 0, targetCanvas.width, targetCanvas.height);
+      return true;
+    } catch {
+      return false;
     }
   }
 

@@ -67,6 +67,7 @@ export class ApiClient {
 
   get(path, options) { return this.request(path, options); }
   post(path, json, options) { return this.request(path, {...options, method: 'POST', json}); }
+  put(path, json, options) { return this.request(path, {...options, method: 'PUT', json}); }
   delete(path, options) { return this.request(path, {...options, method: 'DELETE'}); }
 
   async openStream(path, signal) {

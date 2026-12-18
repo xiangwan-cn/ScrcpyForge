@@ -41,6 +41,10 @@ enum Action {
     Home,
     Recent,
     Rotate,
+    VolumeUp,
+    VolumeDown,
+    Enter,
+    Backspace,
     Text {
         value: String,
     },
@@ -121,6 +125,10 @@ impl Action {
             Self::Home => session.key(3, false).await?,
             Self::Recent => session.key(187, false).await?,
             Self::Rotate => session.rotate_device().await?,
+            Self::VolumeUp => session.key(24, false).await?,
+            Self::VolumeDown => session.key(25, false).await?,
+            Self::Enter => session.key(66, false).await?,
+            Self::Backspace => session.key(67, false).await?,
             Self::Text { value } => session.text(&value).await?,
             Self::ScreenPower { on } => session.screen_power(on).await?,
         }
@@ -207,6 +215,10 @@ mod tests {
             Action::Back,
             Action::Home,
             Action::Recent,
+            Action::VolumeUp,
+            Action::VolumeDown,
+            Action::Enter,
+            Action::Backspace,
             Action::Text {
                 value: "test".into(),
             },

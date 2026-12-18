@@ -1,6 +1,6 @@
-// Bounded, lazy template thumbnails, authorized through the same API client.
-// Blob URLs are released when the page or search result is left.
-import {api, templatePath} from './api.js';
+// Bounded, lazy template thumbnails & opt-in 5s Fleet thumbnails.
+// All Blob URLs are explicitly revoked when leaving the view or hiding the page.
+import {api, devicePath, templatePath} from './api.js';
 
 export class Gallery {
   #observer = null;
@@ -44,14 +44,14 @@ export class Gallery {
     for (const img of document.querySelectorAll('[data-template-thumb]')) {
       if (img.dataset.templateThumb !== path) continue;
       const placeholder = img.parentElement.querySelector('[data-thumb-placeholder]');
-      if (url) { img.src = url; img.hidden = false; placeholder.hidden = true; }
-      else if (failed) placeholder.textContent = '无法读取图片';
+      if (url) { img.src = url; img.hidden = false; if (placeholder) placeholder.hidden = true; }
+      else if (failed && placeholder) placeholder.textContent = '无法读取图片';
     }
   }
 
   mount() {
     this.#observer?.disconnect();
-    if (document.hidden || this.s.view !== 'templates') { this.clearImages(); return; }
+    if (document.hidden || this.s.section !== 'templates') { this.clearImages(); return; }
     const nodes = [...document.querySelectorAll('[data-template-thumb]')];
     this.#visible = new Set(nodes.map(img => img.dataset.templateThumb));
     for (const [key, entry] of this.#entries) {
@@ -65,7 +65,9 @@ export class Gallery {
     this.#observer = new IntersectionObserver(items => {
       for (const item of items) {
         if (!item.isIntersecting) continue;
-        const path = item.target.querySelector('[data-template-thumb]').dataset.templateThumb;
+        const img = item.target.querySelector('[data-template-thumb]');
+        if (!img) continue;
+        const path = img.dataset.templateThumb;
         this.#observer?.unobserve(item.target);
         if (!this.#entries.has(path)) this.#waiting.add(path);
       }
@@ -119,5 +121,97 @@ export class Gallery {
     this.#loader = null;
     this.s.templateLoading = false;
     this.clearImages();
+  }
+}
+
+// Opt-in 5-second conditional ETag JPEGs for visible Fleet cards only.
+export class FleetThumbs {
+  #timer = 0;
+  #entries = new Map(); // id -> {etag, url, controller}
+
+  constructor(state, onAuthError) {
+    this.s = state;
+    this.onAuthError = onAuthError;
+  }
+
+  sync() {
+    const active = this.s.authorized && this.s.connected && !document.hidden &&
+      this.s.section === 'devices' && this.s.deviceMode === 'fleet' && this.s.fleetThumbs;
+    if (!active) { this.stop(); return; }
+    for (const img of document.querySelectorAll('[data-fleet-thumb]')) {
+      const entry = this.#entries.get(img.dataset.fleetThumb);
+      if (entry?.url) {
+        img.src = entry.url;
+        img.hidden = false;
+        const hint = img.parentElement.querySelector('[data-fleet-placeholder]');
+        if (hint) hint.hidden = true;
+      }
+    }
+    if (!this.#timer) this.#tick();
+  }
+
+  async #tick() {
+    clearTimeout(this.#timer);
+    this.#timer = 0;
+    const active = this.s.authorized && this.s.connected && !document.hidden &&
+      this.s.section === 'devices' && this.s.deviceMode === 'fleet' && this.s.fleetThumbs;
+    if (!active) { this.stop(); return; }
+    const nodes = [...document.querySelectorAll('[data-fleet-thumb]')];
+    const ids = new Set(nodes.map(n => n.dataset.fleetThumb));
+    for (const [key, entry] of this.#entries) {
+      if (!ids.has(key)) {
+        entry.controller?.abort();
+        if (entry.url) URL.revokeObjectURL(entry.url);
+        this.#entries.delete(key);
+      }
+    }
+    for (const img of nodes) {
+      const id = img.dataset.fleetThumb;
+      const d = this.s.devices.find(x => x.id === id);
+      if (!d?.online || !d.session) continue;
+      let entry = this.#entries.get(id);
+      if (!entry) { entry = {etag: '', url: '', controller: null}; this.#entries.set(id, entry); }
+      if (entry.controller) continue;
+      const controller = new AbortController();
+      entry.controller = controller;
+      try {
+        const res = await api.get(devicePath(id) + '/frame.jpg', {
+          format: 'blob', etag: entry.etag, signal: controller.signal, timeout: 6000,
+        });
+        if (entry.controller !== controller) continue;
+        if (res.status !== 304 && res.data) {
+          const nextUrl = URL.createObjectURL(res.data);
+          if (entry.url) URL.revokeObjectURL(entry.url);
+          entry.url = nextUrl;
+          entry.etag = res.headers.get('etag') || '';
+        }
+        if (entry.url) {
+          const target = document.querySelector(`[data-fleet-thumb="${CSS.escape(id)}"]`);
+          if (target) {
+            target.src = entry.url;
+            target.hidden = false;
+            const hint = target.parentElement.querySelector('[data-fleet-placeholder]');
+            if (hint) hint.hidden = true;
+          }
+        }
+      } catch (err) {
+        if (!controller.signal.aborted && err?.status === 401) { this.onAuthError(); return; }
+      } finally {
+        if (entry.controller === controller) entry.controller = null;
+      }
+    }
+    if (this.s.fleetThumbs && this.s.section === 'devices' && this.s.deviceMode === 'fleet' && !document.hidden) {
+      this.#timer = setTimeout(() => this.#tick(), 5000);
+    }
+  }
+
+  stop() {
+    clearTimeout(this.#timer);
+    this.#timer = 0;
+    for (const entry of this.#entries.values()) {
+      entry.controller?.abort();
+      if (entry.url) URL.revokeObjectURL(entry.url);
+    }
+    this.#entries.clear();
   }
 }

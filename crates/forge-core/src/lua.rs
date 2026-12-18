@@ -501,7 +501,7 @@ fn frame_asset_path(root: &Option<PathBuf>, value: &str) -> mlua::Result<PathBuf
     Ok(resolved)
 }
 
-fn vision_state_file_name(serial: &str) -> String {
+pub fn vision_state_file_name(serial: &str) -> String {
     // Keep the device component deterministic and filesystem-safe. The short
     // readable prefix helps identify files during troubleshooting, while the
     // hash keeps the name bounded even if a transport supplies a long serial.

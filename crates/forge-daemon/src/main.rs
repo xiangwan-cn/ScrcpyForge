@@ -40,6 +40,9 @@ const MAX_SCRIPT_NAME_BYTES: usize = 128;
 const MAX_SCRIPT_COUNT: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) struct IsLanAccess(pub bool);
+
 #[derive(Clone)]
 struct AppState {
     manager: DeviceManager,
@@ -359,7 +362,11 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn auth_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -465,6 +472,8 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
             );
         }
     }
+    let is_lan = lan.is_some();
+    request.extensions_mut().insert(IsLanAccess(is_lan));
     let Ok(_permit) = state.api_gate.clone().try_acquire_owned() else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2420,6 +2429,14 @@ impl ApiError {
             error: anyhow::Error::msg(message.into()),
             status: StatusCode::NOT_FOUND,
             code: "not_found",
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            error: anyhow::Error::msg(message.into()),
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
         }
     }
 

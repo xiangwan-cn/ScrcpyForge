@@ -257,7 +257,7 @@ fn png_path(root: &FsPath, value: &str, add_extension: bool) -> Result<PathBuf, 
     ensure_png_path(root, path)
 }
 
-fn regular_png(root: &FsPath, key: &str) -> Result<(PathBuf, u64), ApiError> {
+pub(super) fn regular_png(root: &FsPath, key: &str) -> Result<(PathBuf, u64), ApiError> {
     let path = png_path(root, key, false)?;
     let metadata = fs::symlink_metadata(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

@@ -174,6 +174,7 @@ pub(crate) fn web_route_allowed(method: &Method, path: &str) -> bool {
                     | "/api/v2/scripts"
                     | "/api/v2/scripts/runs"
                     | "/api/v2/web/events"
+                    | "/api/v2/web/scripts"
                     | "/api/v2/web/templates"
                     | "/api/v2/web/templates/image"
             ))
@@ -207,11 +208,14 @@ pub(crate) fn web_route_allowed(method: &Method, path: &str) -> bool {
         }
         ["", "api", "v2", "web", "devices", serial, action] => {
             !serial.is_empty()
-                && ((matches!(*action, "video.mp4" | "matches") && *method == Method::GET)
+                && ((matches!(*action, "video.mp4" | "matches" | "roi-state")
+                    && *method == Method::GET)
+                    || (*action == "roi-state" && *method == Method::DELETE)
                     || (*method == Method::POST
-                        && matches!(*action, "control" | "snapshot" | "region")))
+                        && matches!(*action, "control" | "snapshot" | "region" | "test-template")))
         }
         ["", "api", "v2", "web", "scripts", name] => !name.is_empty() && read,
+        ["", "api", "v2", "web", "scripts", name, "source"] => !name.is_empty() && read,
         ["", "api", "v2", "web", "snapshots", id] => !id.is_empty() && *method == Method::DELETE,
         ["", "api", "v2", "web", "templates"] => *method == Method::DELETE,
         _ => false,
@@ -260,8 +264,10 @@ mod tests {
     fn lan_web_allows_only_supported_console_operations() {
         for path in [
             "/",
+            "/web/tokens.css",
             "/web/app.css",
             "/web/app.js",
+            "/web/store.js",
             "/web/direct_preview.js",
             "/web/match_overlay.js",
             "/api/v2/web/devices/device/video.mp4",
@@ -270,7 +276,10 @@ mod tests {
             "/api/v2/web/events",
             "/api/v2/web/templates",
             "/api/v2/web/templates/image",
+            "/api/v2/web/scripts",
             "/api/v2/web/scripts/demo",
+            "/api/v2/web/scripts/demo/source",
+            "/api/v2/web/devices/device/roi-state",
             "/api/v2/sessions/device/frame.jpg",
         ] {
             assert!(web_route_allowed(&Method::GET, path), "{path}");
@@ -294,6 +303,7 @@ mod tests {
             "/api/v2/web/devices/device/control",
             "/api/v2/web/devices/device/snapshot",
             "/api/v2/web/devices/device/region",
+            "/api/v2/web/devices/device/test-template",
             "/api/v2/web/default-capture-profile",
         ] {
             assert!(web_route_allowed(&Method::POST, path), "{path}");
@@ -309,6 +319,14 @@ mod tests {
             assert!(!web_route_allowed(&Method::POST, path), "{path}");
         }
         assert!(web_route_allowed(&Method::DELETE, "/api/v2/web/templates"));
+        assert!(web_route_allowed(
+            &Method::DELETE,
+            "/api/v2/web/devices/device/roi-state"
+        ));
+        assert!(!web_route_allowed(
+            &Method::PUT,
+            "/api/v2/web/scripts/demo/source"
+        ));
         assert!(!web_route_allowed(
             &Method::GET,
             "/api/v2/devices/device/screenshot"
